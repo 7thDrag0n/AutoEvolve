@@ -138,6 +138,7 @@ tr:hover td{background:rgba(255,255,255,.015)}
 .ckpt-gen{font-weight:600;margin-bottom:5px;color:var(--text)}
 .ckpt.current .ckpt-gen{color:var(--amber)}
 .ckpt-row{color:var(--muted);line-height:1.7}
+.evo-value{color:#fff}
 
 /* Code viewer */
 .codebox{background:var(--panel);border:1px solid var(--border);border-radius:5px;padding:12px 16px;overflow:auto;max-height:580px}
@@ -842,13 +843,14 @@ function card(label, value, accent, vcls) {
 function renderLogs(logs) {
   if (_currentTab !== 'logs') return;
   const box = document.getElementById('logbox');
-  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  const scrollTop = box.scrollTop;
+  const atTop = scrollTop < 40;
   box.innerHTML = logs.map(e => {
     const cls = {WARNING:'ll-w',ERROR:'ll-e'}[e.level] || 'll-i';
     const msg = esc(e.msg||'').replace(/\n/g,'<br/>');
     return `<div class="ll ${cls}"><span class="lts">${e.ts||''}</span><span class="llv">[${(e.level||'').slice(0,4)}]</span>${msg}</div>`;
   }).join('');
-  if (atBottom) box.scrollTop = box.scrollHeight;
+  box.scrollTop = atTop ? 0 : scrollTop;
 }
 
 // ── Load code ─────────────────────────────────────────────────
@@ -927,22 +929,22 @@ function renderCheckpoints() {
     const ms = c.metrics_summary || {};
     const isCur = c.generation === gen;
     return `<div class="ckpt ${isCur?'current':''}">
-      <div class="ckpt-gen">Gen ${c.generation}${isCur?' ← current':''}</div>
-      <div class="ckpt-row">PF: ${ms.profit_factor != null ? ms.profit_factor.toFixed(2) : '—'}</div>
-      <div class="ckpt-row">WR: ${ms.win_rate != null ? (ms.win_rate*100).toFixed(1)+'%' : '—'}</div>
-      <div class="ckpt-row">DD: ${ms.max_drawdown != null ? (ms.max_drawdown*100).toFixed(1)+'%' : '—'}</div>
-      <div class="ckpt-row" style="color:var(--muted)">${(c.created_at||'').slice(0,16)}</div>
+      <div class="ckpt-gen">Gen <span class="evo-value">${c.generation}</span>${isCur?' ← current':''}</div>
+      <div class="ckpt-row">PF: <span class="evo-value">${ms.profit_factor != null ? ms.profit_factor.toFixed(2) : '—'}</span></div>
+      <div class="ckpt-row">WR: <span class="evo-value">${ms.win_rate != null ? (ms.win_rate*100).toFixed(1)+'%' : '—'}</span></div>
+      <div class="ckpt-row">DD: <span class="evo-value">${ms.max_drawdown != null ? (ms.max_drawdown*100).toFixed(1)+'%' : '—'}</span></div>
+      <div class="ckpt-row"><span class="evo-value">${esc((c.created_at||'').slice(0,16))}</span></div>
       <div class="ckpt-row" style="color:var(--muted);font-size:.6rem" title="${esc(c.llm_model||'')}">
-        ${esc(c.llm_provider||'—')} · ${esc((c.llm_model||'—').split('/').pop().slice(0,30))}
+        <span class="evo-value">${esc(c.llm_provider||'—')}</span> · <span class="evo-value">${esc((c.llm_model||'—').split('/').pop().slice(0,30))}</span>
       </div>
-      <div class="ckpt-row" style="color:#2d4060;margin-top:3px;font-size:.62rem">${esc((c.changelog||'').slice(0,60))}</div>
+      <div class="ckpt-row" style="margin-top:3px;font-size:.62rem"><span class="evo-value">${esc((c.changelog||'').slice(0,60))}</span></div>
     </div>`;
   }).join('');
 
   // Evo history placeholder
   const evoContent = document.getElementById('evo-content');
   evoContent.innerHTML = `<p style="font-family:var(--mono);font-size:.7rem;color:var(--muted)">
-    ${_checkpoints.length} generations saved. Latest: gen #${_checkpoints[_checkpoints.length-1]?.generation||0}
+    <span class="evo-value">${_checkpoints.length}</span> generations saved. Latest: gen #<span class="evo-value">${_checkpoints[_checkpoints.length-1]?.generation||0}</span>
   </p>`;
 }
 

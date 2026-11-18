@@ -880,10 +880,13 @@ class FTHealthMonitor:
 
         if ok:
             with self._lock:
+                recovered = bool(self._last_error)
                 self._ft_reachable = True
                 self._last_ping    = now
                 self._last_error   = ""
             write_state({"ft_api_ok": True, "ft_last_ping": now})
+            if recovered:
+                append_log("INFO", "FT health: API connection restored — authentication successful")
 
             # Even with API healthy, scan log for strategy runtime errors
             # (FT stays running with API up but strategy can fail per-pair)

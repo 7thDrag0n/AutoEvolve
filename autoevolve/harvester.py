@@ -161,6 +161,9 @@ def _build_sql(col_names: set, where: str = "") -> str:
 
 class Harvester:
 
+    def __init__(self):
+        self._waiting_db_path: Optional[Path] = None
+
     def _open_db(self) -> Optional[tuple]:
         """
         Open the SQLite DB. Returns (conn, col_names set) or None on failure.
@@ -173,40 +176,17 @@ class Harvester:
 
         p = Path(raw).expanduser().resolve()
         if not p.exists():
-            # DB not yet created (fresh FT instance) — silently return None.
-            # Only warn+auto-detect if config is wrong (path set but wrong location).
-            # We distinguish: if raw path was explicitly set but missing, try to help.
-            # If no path was configured at all, just wait silently.
-            if not raw:
-                return None   # no db_path configured, nothing to do yet
+            if self._waiting_db_path != p:
+                append_log("INFO", f"harvester: waiting for configured database: {p}")
+                self._waiting_db_path = p
+            return None
 
-            # Path was configured but doesn't exist yet — could be fresh FT startup.
-            # Auto-detect quietly and only warn once per unique path.
-            from .utils import BASE_DIR
-            candidates = sorted(
-                [c for c in (list(BASE_DIR.rglob("*.sqlite")) +
-                              list(BASE_DIR.parent.rglob("*.sqlite")))
-                 if any(x in c.name.lower() for x in ("dryrun", "trade", "freqtrade"))
-                 and ".autoevolve" not in str(c)],
-                key=lambda c: c.stat().st_mtime, reverse=True
-            )
-            if candidates:
-                p = candidates[0]
-                # Only log if the auto-detected path differs from configured —
-                # i.e. the config is actually wrong, not just "DB not yet created"
-                if p != Path(raw).expanduser().resolve():
-                    append_log("WARNING",
-                        f"harvester: db_path '{raw}' not found — "
-                        f"auto-detected: {p}. "
-                        f"Set freqtrade.db_path in config.yaml to fix.")
-            else:
-                # DB simply doesn't exist yet (FT not started or fresh instance)
-                return None
-
+        conn = None
         try:
-            # Plain connect — safe for concurrent reads with FT writing in WAL mode
-            conn = sqlite3.connect(str(p), check_same_thread=False, timeout=10)
-            conn.execute("PRAGMA query_only = ON")   # read-only guard
+            # Read-only mode also prevents creating an empty DB if FT removes it
+            # between the existence check and this connection (e.g. during reset).
+            conn = sqlite3.connect(p.as_uri() + "?mode=ro", uri=True,
+                                   check_same_thread=False, timeout=10)
 
             cols_info = conn.execute("PRAGMA table_info(trades)").fetchall()
             col_names = {row[1] for row in cols_info}
@@ -214,8 +194,13 @@ class Harvester:
                 conn.close()
                 append_log("WARNING", f"harvester: trades table empty or missing in {p}")
                 return None
+            if self._waiting_db_path is not None:
+                append_log("INFO", f"harvester: configured database available — reading {p}")
+                self._waiting_db_path = None
             return conn, col_names
         except Exception as e:
+            if conn is not None:
+                conn.close()
             append_log("ERROR", f"harvester: cannot open DB {p}: {e}")
             return None
 

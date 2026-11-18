@@ -146,6 +146,10 @@ STRICT RULES:
 # HYPOTHESIS: [what metric should improve and by how much]
 # RISK: [what could go wrong]
 
+9. Return the complete, standalone strategy file, including unchanged methods and
+   helpers. Do not import the previous strategy or refer to auxiliary files,
+   omit sections, or use placeholders for existing code.
+
 OPTIMISATION TARGETS (must beat all of these to be considered an improvement):
   Profit Factor  > {pf}  |  Sharpe  > {sh}  |  Win Rate  > {wr}  |  Max Drawdown  < {dd}
 """
@@ -236,15 +240,6 @@ def _format_concepts(concepts: list[str], gen: int) -> str:
     return "\n".join(lines)
 
 
-def _trim_code(code: str, max_chars: int = 7000) -> str:
-    if len(code) <= max_chars:
-        return code
-    lines = code.splitlines()
-    head, tail = lines[:70], lines[-70:]
-    mid = len(lines) - 140
-    return "\n".join(head + [f"    # ... {mid} lines truncated ..."] + tail)
-
-
 def _trim_perf(perf: dict, max_chars: int = 4000) -> str:
     m = perf.get("metrics", {})
     # Include top 5 worst pairs by total pnl
@@ -332,7 +327,6 @@ class LLMImprover:
         sname    = cfg("freqtrade", "strategy_name", default="AutoEvolveStrategy")
         provider = cfg("llm", "provider", default="anthropic")
 
-        trimmed_code    = _trim_code(code)
         trimmed_perf    = _trim_perf(perf)
         trimmed_history = _trim_history(history)
         mode            = _select_mode(perf, trimmed_history)
@@ -386,27 +380,21 @@ class LLMImprover:
             implementation_plan = analysis.get("implementation_plan", ""),
             expected_impact     = analysis.get("expected_impact", ""),
             risk                = analysis.get("risk", ""),
-            code                = trimmed_code,
+            code                = code,
             perf                = trimmed_perf,
         )
 
         prompt_chars = len(code_system) + len(code_user)
-        # Token budget: 1 token ≈ 4 chars. Trim code further if over budget.
+        # Keep the strategy intact. The estimate is only a local budget check.
         max_tokens_budget = cfg("llm", "max_prompt_tokens", default=50000)
-        budget_chars = max_tokens_budget * 4
-        while len(code_system) + len(code_user) > budget_chars and len(trimmed_code) > 1000:
-            # Shrink code first (most expensive element)
-            trimmed_code = _trim_code(trimmed_code, max_chars=max(1000, len(trimmed_code) - 1000))
-            code_user = _CODE_USER.format(
-                chosen_concept      = analysis.get("chosen_concept", ""),
-                implementation_plan = analysis.get("implementation_plan", ""),
-                expected_impact     = analysis.get("expected_impact", ""),
-                risk                = analysis.get("risk", ""),
-                code                = trimmed_code,
-                perf                = trimmed_perf,
-            )
-        final_chars = len(code_system) + len(code_user)
-        append_log("INFO", f"Code prompt chars={final_chars} (~{final_chars//4} tokens)")
+        estimated_tokens = (prompt_chars + 3) // 4
+        if estimated_tokens > max_tokens_budget:
+            append_log("ERROR",
+                f"Complete strategy prompt is ~{estimated_tokens} tokens, above "
+                f"llm.max_prompt_tokens={max_tokens_budget}. Increase the budget "
+                "to send the complete strategy.")
+            return None
+        append_log("INFO", f"Code prompt chars={prompt_chars} (~{estimated_tokens} tokens)")
 
         max_attempts = 3
         for attempt in range(max_attempts):
@@ -428,8 +416,8 @@ class LLMImprover:
                             f"LLM success gen={gen} attempt={attempt+1} "
                             f"chars={len(cleaned)}")
                         return cleaned
-                    msg = (f"Validation failed attempt {attempt+1}: "
-                           f"missing required class/method signatures")
+                    msg = (f"Validation failed attempt {attempt+1}; "
+                           "see the preceding validator warning for the cause")
                     logger.warning(msg); append_log("WARNING", msg)
             except Exception as e:
                 err = str(e)
