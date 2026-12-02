@@ -17,17 +17,37 @@ import shutil
 import subprocess
 import threading
 import time
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
+from functools import wraps
 
 from .utils import (
     cfg, local_str, append_log, write_state, read_state,
     ft_executable, ft_python, ft_config_path, ft_log_path,
-    LOG_MAX_BYTES, LOG_BACKUP_COUNT, BASE_DIR,
+    LOG_MAX_BYTES, LOG_BACKUP_COUNT, BASE_DIR, STATE_DIR, atomic_write, tail_lines,
 )
 
 logger = logging.getLogger("autoevolve.deployer")
+_process_lock = threading.RLock()
+_checkpoint_lock = threading.RLock()
+
+
+def _process_operation(method):
+    @wraps(method)
+    def call(*args, **kwargs):
+        with _process_lock:
+            return method(*args, **kwargs)
+    return call
+
+
+def _checkpoint_operation(method):
+    @wraps(method)
+    def call(*args, **kwargs):
+        with _checkpoint_lock:
+            return method(*args, **kwargs)
+    return call
 
 
 # ══════════════════════════════════════════════════════════════
@@ -45,28 +65,73 @@ class CheckpointManager:
 
     def save(self, gen: int, code: str, metrics: dict,
              reason: str, changelog: str = "",
-             llm_model: str = "unknown", llm_provider: str = "unknown") -> Path:
+             llm_model: str = "unknown", llm_provider: str = "unknown",
+             parent: Optional[int] = None, status: str = "committed") -> Path:
         self._refresh()
         d = self._dir / f"gen_{gen:04d}"
+        if d.exists():
+            if reason != "ft_error_fix":
+                raise ValueError(f"Generation {gen} already exists")
+            # Keep each prior repair revision before publishing its replacement.
+            revisions = d / "revisions"
+            revisions.mkdir(exist_ok=True)
+            revision = revisions / f"revision_{len(list(revisions.iterdir())) + 1:04d}"
+            revision.mkdir()
+            for name in ("strategy.py", "metrics.json", "meta.json"):
+                if (d / name).exists():
+                    shutil.copy2(d / name, revision / name)
         d.mkdir(exist_ok=True)
-        (d / "strategy.py").write_text(code, encoding="utf-8")
-        (d / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+        atomic_write(d / "strategy.py", code)
+        atomic_write(d / "metrics.json", json.dumps(metrics, indent=2))
         meta = {
             "generation":      gen,
+            "parent":          parent,
+            "status":          status,
             "created_at":      local_str(),
             "trigger_reason":  reason,
             "changelog":       changelog,
             "llm_model":       llm_model,
             "llm_provider":    llm_provider,
+            "metrics_role":    "parent_before_deploy",
+            "metric_version":  metrics.get("metrics", {}).get("metric_version", 1),
             "metrics_summary": {
                 k: metrics.get("metrics", {}).get(k)
                 for k in ["win_rate", "profit_factor", "sharpe", "max_drawdown"]
             },
         }
-        (d / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        atomic_write(d / "meta.json", json.dumps(meta, indent=2))
         logger.info(f"Checkpoint saved: gen {gen}")
-        self._prune()
+        if status == "committed":
+            self._prune()
         return d
+
+    def mark_status(self, gen: int, status: str) -> None:
+        path = self._dir / f"gen_{gen:04d}" / "meta.json"
+        if not path.exists():
+            return
+        meta = json.loads(path.read_text(encoding="utf-8"))
+        meta["status"] = status
+        atomic_write(path, json.dumps(meta, indent=2))
+
+    def next_gen(self) -> int:
+        self._refresh()
+        numbers = [int(p.name[4:]) for p in self._dir.glob("gen_*") if p.is_dir() and p.name[4:].isdigit()]
+        return max(numbers, default=0) + 1
+
+    @_checkpoint_operation
+    def revision(self) -> str:
+        self._refresh()
+        files = list(self._dir.glob("gen_*/meta.json"))
+        return f"{len(files)}-{max((p.stat().st_mtime_ns for p in files), default=0)}"
+
+    def save_evaluation(self, gen: int, metrics: dict, outcome: str) -> None:
+        path = self._dir / f"gen_{gen:04d}" / "meta.json"
+        if not path.exists():
+            return
+        meta = json.loads(path.read_text(encoding="utf-8"))
+        meta["evaluation"] = {"outcome": outcome, "evaluated_at": local_str(),
+                              "metrics": metrics}
+        atomic_write(path, json.dumps(meta, indent=2))
 
     def load_code(self, gen: int) -> Optional[str]:
         self._refresh()
@@ -75,14 +140,20 @@ class CheckpointManager:
 
     def latest_gen(self) -> int:
         self._refresh()
-        dirs = sorted(self._dir.glob("gen_*"))
+        dirs = sorted((p for p in self._dir.glob("gen_*") if p.name[4:].isdigit()),
+                      key=lambda p: int(p.name[4:]), reverse=True)
         if not dirs:
             return 0
-        try:
-            return int(dirs[-1].name.replace("gen_", ""))
-        except ValueError:
-            return 0
+        for directory in dirs:
+            try:
+                meta = directory / "meta.json"
+                if meta.exists() and json.loads(meta.read_text(encoding="utf-8")).get("status", "committed") == "committed":
+                    return int(directory.name.replace("gen_", ""))
+            except (OSError, ValueError):
+                continue
+        return 0
 
+    @_checkpoint_operation
     def all_meta(self) -> list[dict]:
         self._refresh()
         result = []
@@ -90,14 +161,24 @@ class CheckpointManager:
             f = d / "meta.json"
             if f.exists():
                 try:
-                    result.append(json.loads(f.read_text()))
+                    meta = json.loads(f.read_text(encoding="utf-8"))
+                    if type(meta.get("generation")) is int:
+                        result.append(meta)
                 except Exception:
                     pass
-        return result
+        return sorted(result, key=lambda meta: meta["generation"])
 
+    @_checkpoint_operation
     def _prune(self):
         max_g = cfg("checkpoints", "max_generations", default=10)
-        for d in sorted(self._dir.glob("gen_*"))[:-max_g]:
+        if max_g <= 0:
+            return
+        state = read_state()
+        protected = {state.get("current_gen"), state.get("parent_gen")}
+        folders = sorted((p for p in self._dir.glob("gen_*") if p.name[4:].isdigit()), key=lambda p: int(p.name[4:]))
+        for d in folders[:-max_g]:
+            if int(d.name[4:]) in protected:
+                continue
             shutil.rmtree(d, ignore_errors=True)
 
 
@@ -236,11 +317,14 @@ def _block_is_strategy_error(block_lines: list[str], full_text: str) -> bool:
     # Rule 1: Traceback + exception line anywhere in block
     has_traceback = _TRACEBACK_MARKER in full_text
     has_exception = any(_EXCEPTION_LINE_RE.search(ln) for ln in block_lines)
-    if has_traceback and has_exception:
+    strategy_context = (_STRATEGY_FILE_RE.search(full_text)
+                        or cfg("freqtrade", "strategy_name", default="AutoEvolveStrategy") + ".py" in full_text)
+    if has_traceback and has_exception and strategy_context:
         return True
 
     # Rule 2: Explicit patterns
-    if any(pat.search(full_text) for pat in _STRATEGY_ERROR_PATTERNS):
+    if any(pat.search(full_text) for pat in _STRATEGY_ERROR_PATTERNS) and (
+            strategy_context or "load Strategy" in full_text):
         return True
 
     # Rule 3: FT's "Unable to analyze candle" wrapper —
@@ -381,12 +465,14 @@ class FTManager:
             return False
 
     # ── Start ─────────────────────────────────────────────────
+    @_process_operation
     def start(self) -> bool:
-        # Kill any existing FT instance first (single-instance guarantee)
+        if read_state().get("ft_desired") == "stopped":
+            append_log("INFO", "FreqTrade start cancelled by the latest Stop command")
+            return False
         if self.is_running():
-            append_log("WARNING", "FT already running — stopping before restart")
-            self.stop()
-            time.sleep(2)
+            append_log("INFO", "FreqTrade is already running")
+            return self.wait_ready()
 
         cfg_path = ft_config_path()
         sname    = cfg("freqtrade", "strategy_name", default="AutoEvolveStrategy")
@@ -446,6 +532,18 @@ class FTManager:
                     break
         append_log("INFO", f"FT working directory: {ft_cwd}")
 
+        # Record the log file size at FT start — the health monitor
+        # will only scan lines written AFTER this offset, so old error
+        # entries from previous sessions never trigger false auto-fixes.
+        log_offset = 0
+        try:
+            lf = ft_log_path()
+            if lf.exists():
+                log_offset = lf.stat().st_size
+        except Exception:
+            pass
+
+
         try:
             with open(self._STARTUP_LOG, "w", encoding="utf-8") as ft_out:
                 if platform.system() == "Windows":
@@ -466,22 +564,10 @@ class FTManager:
                         cwd=ft_cwd,
                     )
 
-            # Record the log file size at FT start — the health monitor
-            # will only scan lines written AFTER this offset, so old error
-            # entries from previous sessions never trigger false auto-fixes.
-            log_offset = 0
-            try:
-                lf = ft_log_path()
-                if lf.exists():
-                    log_offset = lf.stat().st_size
-            except Exception:
-                pass
-
             write_state({
                 "ft_pid":            proc.pid,
                 "ft_status":         "starting",
                 "ft_running":        False,
-                "ft_desired":        "running",
                 "ft_started_at":     local_str(),
                 "ft_log_scan_from":  log_offset,
                 "ft_error":          None,
@@ -491,17 +577,29 @@ class FTManager:
                 f"FreqTrade launched — PID {proc.pid}  "
                 f"startup output → {self._STARTUP_LOG}")
 
-            # Wait 4 s then confirm the process is still alive
-            time.sleep(4)
-            if self._pid_alive(proc.pid):
+            # Keep Stop responsive while the process initializes.
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline:
+                if read_state().get("ft_desired") == "stopped":
+                    self.stop()
+                    append_log("INFO", "FreqTrade startup cancelled by Stop")
+                    return False
+                time.sleep(0.1)
+            if self._pid_alive(proc.pid) and self.wait_ready():
                 write_state({"ft_status": "running", "ft_running": True})
                 append_log("INFO", f"FreqTrade running OK — PID {proc.pid}")
                 return True
             else:
+                if read_state().get("ft_desired") == "stopped":
+                    self.stop()
+                    append_log("INFO", "FreqTrade startup cancelled by Stop")
+                    return False
+                if self._pid_alive(proc.pid):
+                    write_state({"ft_status": "api_unavailable", "ft_running": True, "ft_pid": proc.pid})
+                    append_log("WARNING", f"FreqTrade PID {proc.pid} is alive but its API is not ready; keeping its PID")
+                    return False
                 try:
-                    output     = self._STARTUP_LOG.read_text(
-                                     encoding="utf-8", errors="replace")
-                    last_lines = "\n".join(output.splitlines()[-30:])
+                    last_lines = "\n".join(tail_lines(self._STARTUP_LOG, 30))
                 except Exception:
                     last_lines = "(could not read startup log)"
                 msg = (f"FreqTrade exited immediately.\n"
@@ -522,6 +620,7 @@ class FTManager:
             return False
 
     # ── Stop ──────────────────────────────────────────────────
+    @_process_operation
     def stop(self) -> bool:
         """Stop ONLY the FreqTrade process that AutoEvolve started (by PID).
         Never uses broad process-name kills that could affect independent
@@ -536,10 +635,13 @@ class FTManager:
 
             pid = int(pid)
             if platform.system() == "Windows":
-                subprocess.run(
-                    ["taskkill", "/F", "/PID", str(pid)],
-                    capture_output=True,
+                result = subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    capture_output=True, timeout=15,
                 )
+                if result.returncode != 0 and self._pid_alive(pid):
+                    append_log("ERROR", f"Could not stop FreqTrade PID {pid}; keeping process state")
+                    return False
             else:
                 try:
                     _os.kill(pid, 15)   # SIGTERM — give FT a chance to shut cleanly
@@ -549,6 +651,12 @@ class FTManager:
                 except ProcessLookupError:
                     pass   # already dead — that's fine
 
+            deadline = time.monotonic() + 5
+            while self._pid_alive(pid) and time.monotonic() < deadline:
+                time.sleep(0.2)
+            if self._pid_alive(pid):
+                append_log("ERROR", f"FreqTrade PID {pid} is still running")
+                return False
             write_state({"ft_pid": None, "ft_status": "stopped", "ft_running": False})
             append_log("INFO", f"FreqTrade stopped (PID {pid})")
             return True
@@ -557,8 +665,10 @@ class FTManager:
             return False
 
     # ── Restart ───────────────────────────────────────────────
+    @_process_operation
     def restart(self) -> bool:
-        self.stop()
+        if not self.stop():
+            return False
         time.sleep(3)
         return self.start()
 
@@ -579,6 +689,7 @@ class FTManager:
             return False
 
     # ── Is running ────────────────────────────────────────────
+    @_process_operation
     def is_running(self) -> bool:
         """
         Check if OUR FreqTrade instance is running via PID, then process scan.
@@ -598,6 +709,26 @@ class FTManager:
         return False
 
     # ── REST helpers (hot-reload only) ────────────────────────
+    def wait_ready(self, timeout: int = 45) -> bool:
+        """Wait for the owned process and authenticated API to become ready."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if read_state().get("ft_desired") == "stopped":
+                return False
+            if not self.is_running():
+                return False
+            ok, _ = self._api_auth()
+            if ok:
+                return True
+            time.sleep(1)
+        return False
+
+    def reload_ready(self) -> bool:
+        if not self.api_reload():
+            return False
+        time.sleep(1)
+        return self.wait_ready()
+
     def _api_auth(self) -> tuple[bool, str]:
         """
         Authenticate to the FT REST API using HTTP Basic Auth.
@@ -646,15 +777,15 @@ class FTManager:
         except Exception:
             return -1, -1
 
-    def api_open_trade_profits(self) -> list[dict]:
+    def api_open_trade_profits(self) -> Optional[list[dict]]:
         """
         Fetch current unrealized profit for each open trade via FT REST API.
-        Returns list of {pair, profit_pct, profit_abs} or [] on failure.
+        Returns trade profits, [] for no open trades, or None on API failure.
         """
         try:
             ok, token = self._api_auth()
             if not ok:
-                return []
+                return None
             import requests as _req
             api  = cfg("freqtrade", "api", default={})
             host = api.get("host", "127.0.0.1")
@@ -664,10 +795,11 @@ class FTManager:
                 headers={"Authorization": f"Bearer {token}"}, timeout=5,
             )
             if r.status_code != 200:
-                return []
+                return None
             trades = r.json() if isinstance(r.json(), list) else r.json().get("trades", [])
             return [
                 {
+                    "id":         t.get("trade_id", t.get("id")),
                     "pair":       t.get("pair", ""),
                     "profit_pct": round(float(t.get("profit_pct", t.get("profit_ratio", 0) * 100)), 2),
                     "profit_abs": round(float(t.get("profit_abs", t.get("total_profit_abs", 0))), 4),
@@ -675,7 +807,7 @@ class FTManager:
                 for t in trades
             ]
         except Exception:
-            return []
+            return None
 
     def api_reload(self) -> bool:
         ok, token = self._api_auth()
@@ -814,6 +946,8 @@ class FTHealthMonitor:
 
         # callback injected by Orchestrator
         self.on_strategy_error = None   # callable(excerpt: str)
+        self.on_strategy_healthy = None
+        self._clean_scans = 0
 
         self._ft = FTManager()
 
@@ -870,6 +1004,12 @@ class FTHealthMonitor:
                 append_log("WARNING", "FT desired=running but process not found")
             with self._lock:
                 self._ft_reachable = False
+            write_state({"ft_api_ok": False})
+            if ft_desired == "running":
+                is_strategy_err, excerpt = self._ft.check_for_strategy_error()
+                if is_strategy_err and self.on_strategy_error and state.get("status") != "fixing_ft_error":
+                    self._clean_scans = 0
+                    self.on_strategy_error(excerpt, crashed=True)
             return
 
         with self._lock:
@@ -896,6 +1036,7 @@ class FTHealthMonitor:
                 self._total_checks_since_scan = 0
                 is_strategy_err, excerpt = self._ft.check_for_strategy_error()
                 if is_strategy_err:
+                    self._clean_scans = 0
                     # Only trigger if this is a NEW error (not already being fixed)
                     state = read_state()
                     already_fixing = state.get("status") == "fixing_ft_error"
@@ -911,11 +1052,13 @@ class FTHealthMonitor:
                             except Exception as e:
                                 logger.error(f"on_strategy_error callback error: {e}")
                 else:
+                    self._clean_scans += 1
+                    if self._clean_scans >= 3 and self.on_strategy_healthy:
+                        self.on_strategy_healthy()
                     # Log clean — clear any stale error panel if not already fixed
                     state = read_state()
                     if state.get("ft_error_full") and state.get("status") != "fixing_ft_error":
-                        write_state({"ft_error": None, "ft_error_full": None,
-                                     "ft_error_count": 0})
+                        write_state({"ft_error": None, "ft_error_full": None})
             return
 
         # Auth failed while FT should be running
@@ -976,49 +1119,149 @@ class Deployer:
     def __init__(self, checkpoints: CheckpointManager):
         self.cp = checkpoints
         self.ft = FTManager()
+        self.recover_pending()
+
+    def _transaction_path(self) -> Path:
+        return STATE_DIR / "deployment.json"
+
+    def recover_pending(self) -> None:
+        path = self._transaction_path()
+        if not path.exists():
+            return
+        transaction = json.loads(path.read_text(encoding="utf-8"))
+        if transaction["phase"] == "committed":
+            if transaction.get("new_checkpoint"):
+                self.cp.mark_status(transaction["target_gen"], "committed")
+            write_state(transaction["target_state"])
+            path.unlink()
+            append_log("INFO", "Recovered committed deployment state")
+            return
+        if not self._restore(transaction):
+            raise RuntimeError("Pending deployment recovery failed; original generation restored on disk")
+        path.unlink()
+        append_log("WARNING", "Recovered interrupted deployment to its previous generation")
+
+    def _restore(self, transaction: dict) -> bool:
+        dest = Path(transaction["destination"])
+        previous = transaction.get("previous_code")
+        if previous is None:
+            dest.unlink(missing_ok=True)
+        else:
+            atomic_write(dest, previous)
+        before = transaction.get("checkpoint_before")
+        if before:
+            folder = self.cp._dir / f"gen_{transaction['target_gen']:04d}"
+            failed = folder / "revisions" / f"failed_{time.time_ns()}"
+            failed.mkdir(parents=True, exist_ok=True)
+            for name in before:
+                if (folder / name).exists():
+                    shutil.copy2(folder / name, failed / name)
+            for name, content in before.items():
+                atomic_write(folder / name, content)
+        elif transaction.get("new_checkpoint"):
+            self.cp.mark_status(transaction["target_gen"], "failed")
+        previous_state = {key: value for key, value in transaction["previous_state"].items() if key != "ft_desired"}
+        write_state(previous_state)
+        if (transaction.get("should_run", transaction["was_running"])
+                and read_state().get("ft_desired") != "stopped"):
+            ready = self.ft.reload_ready() if self.ft.is_running() else False
+            if not ready:
+                ready = self.ft.restart()
+            if not ready:
+                write_state({"ft_status": "recovery_failed"})
+                return False
+        return True
+
+    @_process_operation
+    def _apply(self, code: str, gen: int, reason: str, changelog: str,
+               parent: Optional[int], new_checkpoint: bool,
+               checkpoint_before: Optional[dict] = None, checkpoint_data: Optional[dict] = None) -> bool:
+        self.recover_pending()
+        sname = cfg("freqtrade", "strategy_name", default="AutoEvolveStrategy")
+        dest = Path(cfg("freqtrade", "strategies_dir", default="")).expanduser() / f"{sname}.py"
+        state = read_state()
+        was_running = self.ft.is_running()
+        keys = ("current_gen", "parent_gen", "deploy_at", "deployed_at", "monitoring",
+                "last_changelog", "is_rollback", "ft_desired", "ft_error_count", "ft_error_signature")
+        transaction = {
+            "phase": "pending", "destination": str(dest.resolve()), "target_gen": gen,
+            "previous_code": dest.read_text(encoding="utf-8") if dest.exists() else None,
+            "previous_state": {key: state.get(key) for key in keys},
+            "was_running": was_running, "new_checkpoint": new_checkpoint,
+            "should_run": was_running or state.get("ft_desired") == "running",
+            "checkpoint_before": checkpoint_before,
+            "log_offset": ft_log_path().stat().st_size if ft_log_path().exists() else 0,
+        }
+        path = self._transaction_path()
+        atomic_write(path, json.dumps(transaction))
+        started = local_str()
+        try:
+            if checkpoint_data is not None:
+                self.cp.save(gen, code, reason=reason, changelog=changelog,
+                             parent=parent, status="pending", **checkpoint_data)
+            atomic_write(dest, code)
+            # Offline evolution publishes code without changing the desired FT state.
+            if transaction["should_run"]:
+                ready = self.ft.reload_ready() if was_running else False
+                if not ready and read_state().get("ft_desired") != "stopped":
+                    ready = self.ft.restart()
+                if not ready:
+                    raise RuntimeError("FreqTrade did not become ready")
+            target = {
+                "current_gen": gen, "parent_gen": parent, "deploy_at": started,
+                "deployed_at": started, "is_rollback": reason == "rollback",
+                "last_changelog": changelog, "ft_error": None,
+                "ft_error_count": state.get("ft_error_count", 0) if reason == "ft_error_fix" else 0,
+                "monitoring": reason != "rollback", "evolving_to_gen": None,
+                "status": "monitoring" if reason != "rollback" else "running",
+                "ft_log_scan_from": transaction["log_offset"],
+            }
+            transaction.update(phase="committed", target_state=target)
+            atomic_write(path, json.dumps(transaction))
+            if new_checkpoint:
+                self.cp.mark_status(gen, "committed")
+            write_state(target)
+            path.unlink()
+            self.cp._prune()
+            append_log("INFO", f"Generation {gen} applied successfully")
+            return True
+        except Exception as exc:
+            if transaction["phase"] == "committed":
+                raise RuntimeError("Deployment committed; state recovery is pending") from exc
+            append_log("ERROR", f"Deployment failed: {exc}; restoring previous generation")
+            if self._restore(transaction):
+                path.unlink()
+            return False
 
     def deploy(self, code: str, gen: int, metrics: dict,
                reason: str, changelog: str,
                llm_model: str = "unknown", llm_provider: str = "unknown") -> bool:
-        code = self._inject_meta(code, gen, gen - 1, reason, metrics, changelog)
-        self.cp.save(gen, code, metrics, reason, changelog,
-                     llm_model=llm_model, llm_provider=llm_provider)
-
-        sname = cfg("freqtrade", "strategy_name", default="AutoEvolveStrategy")
-        dest  = Path(cfg("freqtrade", "strategies_dir", default="")).expanduser()
-        dest.mkdir(parents=True, exist_ok=True)
-        (dest / f"{sname}.py").write_text(code, encoding="utf-8")
-        append_log("INFO", f"Gen {gen} deployed → {dest / sname}.py")
-
-        reloaded = self.ft.api_reload()
-        if not reloaded:
-            append_log("WARNING", "REST reload failed — restarting FT")
-            reloaded = self.ft.restart()
-
-        write_state({
-            "current_gen":    gen,
-            "deployed_at":    local_str(),
-            "is_rollback":    False,
-            "last_changelog": changelog,
-            "ft_error":       None,
-            "ft_error_count": 0,
-        })
-        return reloaded
+        parent = read_state().get("current_gen", gen - 1)
+        before = None
+        folder = self.cp._dir / f"gen_{gen:04d}"
+        if folder.exists() and reason != "ft_error_fix":
+            append_log("ERROR", f"Generation {gen} already exists")
+            return False
+        if reason == "ft_error_fix" and folder.exists():
+            before = {name: (folder / name).read_text(encoding="utf-8")
+                      for name in ("strategy.py", "metrics.json", "meta.json") if (folder / name).exists()}
+            parent = json.loads(before.get("meta.json", "{}")).get("parent", gen - 1)
+        code = self._inject_meta(code, gen, parent, reason, metrics, changelog)
+        data = {"metrics": metrics, "llm_model": llm_model, "llm_provider": llm_provider}
+        return self._apply(code, gen, reason, changelog, parent, True, before, data)
 
     def rollback(self, to_gen: int) -> bool:
         code = self.cp.load_code(to_gen)
         if not code:
-            append_log("ERROR", f"Rollback failed — gen {to_gen} not in checkpoints")
+            append_log("ERROR", f"Rollback failed: generation {to_gen} unavailable")
             return False
-        sname = cfg("freqtrade", "strategy_name", default="AutoEvolveStrategy")
-        dest  = Path(cfg("freqtrade", "strategies_dir", default="")).expanduser()
-        (dest / f"{sname}.py").write_text(code, encoding="utf-8")
-        append_log("WARNING", f"Rolled back to gen {to_gen}")
-        reloaded = self.ft.api_reload()
-        if not reloaded:
-            self.ft.restart()
-        write_state({"current_gen": to_gen, "is_rollback": True})
-        return True
+        meta = self.cp._dir / f"gen_{to_gen:04d}" / "meta.json"
+        data = json.loads(meta.read_text(encoding="utf-8"))
+        if data.get("status", "committed") != "committed":
+            append_log("ERROR", f"Generation {to_gen} has no successful deployment")
+            return False
+        parent = data.get("parent", to_gen - 1)
+        return self._apply(code, to_gen, "rollback", f"Rollback to generation {to_gen}", parent, False)
 
     def should_rollback(self, post_metrics: dict) -> bool:
         m       = post_metrics.get("metrics", {})
@@ -1029,7 +1272,7 @@ class Deployer:
         if wr < min_wr:
             append_log("WARNING", f"Win rate {wr:.1%} < {min_wr:.1%} → rollback")
             return True
-        if mdd > max_mdd:
+        if mdd is not None and mdd > max_mdd:
             append_log("WARNING", f"Drawdown {mdd:.1%} > {max_mdd:.1%} → rollback")
             return True
         return False
@@ -1044,6 +1287,8 @@ class Deployer:
             f'#   "created_at": "{local_str()}",\n'
             f'#   "trigger": "{reason}",\n'
             f'#   "metrics": {json.dumps(ms)},\n'
+            f'#   "metrics_role": "parent_before_deploy",\n'
+            f'#   "metric_version": {metrics.get("metrics", {}).get("metric_version", 1)},\n'
             f'#   "changelog": "{changelog[:200]}"\n'
             f"# }}"
         )

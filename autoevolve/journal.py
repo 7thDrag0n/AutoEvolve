@@ -67,6 +67,15 @@ class Journal:
         lines = ["=== EVOLUTION HISTORY (most recent last) ==="]
         for e in relevant:
             m  = e.get("data", {}).get("metrics", {})
+            version = m.get("metric_version", 1)
+            role = "parent before deploy" if e["event"] == EV_DEPLOYED else "observed evaluation"
+            if version < 2:
+                # Legacy DD/Sharpe/PF used incompatible formulas. Keep changes/outcomes.
+                metric_text = "legacy metrics omitted"
+            else:
+                sharpe = m.get("sharpe", "?") if version >= 3 else "old daily basis"
+                metric_text = (f"PF={m.get('profit_factor','?')}  WR={m.get('win_rate','?')}  "
+                               f"DD={m.get('max_drawdown','?')}  Sharpe={sharpe}")
             cl = e.get("data", {}).get("changelog",
                  e.get("data", {}).get("reason", ""))
             status = {
@@ -77,10 +86,7 @@ class Journal:
             }.get(e["event"], e["event"].upper())
             lines.append(
                 f"[{e['ts'][:10]}] Gen {e['gen']:>3} {status:16} | "
-                f"PF={m.get('profit_factor','?')}  "
-                f"WR={m.get('win_rate','?')}  "
-                f"DD={m.get('max_drawdown','?')}  "
-                f"Sharpe={m.get('sharpe','?')} | "
+                f"{role} | {metric_text} | "
                 f"{str(cl)[:80]}"
             )
         return "\n".join(lines)

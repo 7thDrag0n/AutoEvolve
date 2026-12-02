@@ -10,10 +10,14 @@ import logging
 import logging.handlers
 import os
 import platform
+import re
 import sys
 import threading
 import time
-from datetime import datetime
+import tempfile
+import uuid
+from collections import deque
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -95,6 +99,71 @@ def utc_to_local_str(iso_str: str) -> str:
         return iso_str
 
 
+def as_utc(value: str) -> datetime:
+    """SQLite timestamps without an offset are UTC. Preserve explicit offsets."""
+    parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def read_ft_config(path: Optional[Path] = None, ancestors: tuple = ()) -> dict:
+    """Read FreqTrade JSON with comments/includes without changing the file."""
+    path = (path or ft_config_path()).resolve()
+    if path in ancestors:
+        raise ValueError(f"Circular FreqTrade config include: {path}")
+    raw = path.read_text(encoding="utf-8-sig")
+    tokens = r'"(?:\\.|[^"\\])*"|//[^\r\n]*|/\*[\s\S]*?\*/'
+    cleaned = re.sub(tokens, lambda m: m[0] if m[0].startswith('"') else "", raw)
+    cleaned = re.sub(r'"(?:\\.|[^"\\])*"|,\s*(?=[}\]])',
+                     lambda m: m[0] if m[0].startswith('"') else "", cleaned)
+    data = json.loads(cleaned)
+    for include in data.get("add_config_files", []):
+        child = read_ft_config(path.parent / include, ancestors + (path,))
+        data = _merge_config(data, child)
+    return data
+
+
+def _merge_config(base: dict, override: dict) -> dict:
+    result = dict(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            value = _merge_config(result[key], value)
+        result[key] = value
+    return result
+
+
+def atomic_write(path: Path, content: str) -> None:
+    """Publish a complete file on the same filesystem, preserving the old file on failure."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=path.name + ".", suffix=".tmp", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def tail_lines(path: Path, count: int, max_bytes: int = 262144) -> list[str]:
+    """Read a bounded suffix, discarding a partial first UTF-8 line."""
+    if not path.exists() or count <= 0:
+        return []
+    with path.open("rb") as stream:
+        stream.seek(0, 2)
+        start = max(0, stream.tell() - max_bytes)
+        stream.seek(start)
+        raw = stream.read(max_bytes)
+    if start:
+        raw = raw.partition(b"\n")[2]
+    return list(deque(raw.decode("utf-8", errors="replace").splitlines(), maxlen=count))
+
+
 # ══════════════════════════════════════════════════════════════
 # Logging setup
 # ══════════════════════════════════════════════════════════════
@@ -108,9 +177,9 @@ class _AppLogHandler(logging.Handler):
         try:
             lvl = record.levelname  # INFO / WARNING / ERROR / DEBUG
             msg = self.format(record)
-            _rotate_app_log()
             entry = {"ts": local_str(), "level": lvl, "msg": msg}
             with _log_lock:
+                _rotate_app_log()
                 with open(LOG_FILE, "a", encoding="utf-8") as f:
                     f.write(json.dumps(entry) + "\n")
         except Exception:
@@ -195,7 +264,7 @@ def read_logs(n: int = 300) -> list[dict]:
     if not LOG_FILE.exists():
         return []
     try:
-        lines = LOG_FILE.read_text(encoding="utf-8").strip().split("\n")
+        lines = tail_lines(LOG_FILE, n)
         result = []
         for line in lines[-n:]:
             try:
@@ -239,9 +308,11 @@ def write_state(update: dict) -> None:
             existing = _read_state_raw()
             existing.update(update)
             existing["updated_at"] = local_str()
-            STATE_FILE.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+            if STATE_FILE.exists():
+                atomic_write(STATE_FILE.with_suffix(".json.bak"), json.dumps(_read_state_raw()))
+            atomic_write(STATE_FILE, json.dumps(existing, indent=2))
     except Exception as e:
-        print(f"[write_state error] {e}", file=sys.stderr)
+        raise RuntimeError(f"Cannot persist AutoEvolve state: {e}") from e
 
 
 def read_state() -> dict:
@@ -252,17 +323,30 @@ def read_state() -> dict:
 def _read_state_raw() -> dict:
     try:
         return json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
-    except Exception:
-        return {}
+    except (OSError, ValueError) as exc:
+        backup = STATE_FILE.with_suffix(".json.bak")
+        try:
+            return json.loads(backup.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise RuntimeError("AutoEvolve state and its backup are unreadable") from exc
 
 
 # ══════════════════════════════════════════════════════════════
 # Control file
 # ══════════════════════════════════════════════════════════════
 _control_lock: threading.Lock = threading.Lock()
+CONTROL_EVENT = threading.Event()
+_FT_CONTROLS = {"start_ft", "stop_ft", "restart_ft", "reload_ft"}
+
+
+def _compact_controls(queue: list) -> list:
+    """Apply the latest FT intent before any queued strategy operation."""
+    ft = [cmd for cmd in queue if cmd.get("action") in _FT_CONTROLS]
+    other = [cmd for cmd in queue if cmd.get("action") not in _FT_CONTROLS]
+    return ([ft[-1]] if ft else []) + other
 
 def send_control(action: str, **kwargs) -> None:
-    cmd = {"action": action, "sent_at": local_str(), **kwargs}
+    cmd = {"action": action, "sent_at": local_str(), **kwargs, "id": uuid.uuid4().hex}
     with _control_lock:
         try:
             queue: list = []
@@ -276,9 +360,13 @@ def send_control(action: str, **kwargs) -> None:
                 except Exception:
                     queue = []
             queue.append(cmd)
-            CONTROL_FILE.write_text(json.dumps(queue, indent=2), encoding="utf-8")
+            atomic_write(CONTROL_FILE, json.dumps(_compact_controls(queue), indent=2))
+            desired = {"start_ft": "running", "restart_ft": "running", "stop_ft": "stopped"}
+            if action in desired:
+                write_state({"ft_desired": desired[action], "ft_control_id": cmd["id"]})
+            CONTROL_EVENT.set()
         except Exception as e:
-            print(f"[send_control error] {e}", file=sys.stderr)
+            raise RuntimeError(f"Cannot queue control command: {e}") from e
 
 
 def consume_control() -> Optional[dict]:
@@ -288,7 +376,7 @@ def consume_control() -> Optional[dict]:
         try:
             existing = json.loads(CONTROL_FILE.read_text(encoding="utf-8"))
             if isinstance(existing, list):
-                queue = existing
+                queue = _compact_controls(existing)
             elif isinstance(existing, dict):
                 queue = [existing]
             else:
@@ -299,7 +387,7 @@ def consume_control() -> Optional[dict]:
                 return None
             cmd = queue.pop(0)
             if queue:
-                CONTROL_FILE.write_text(json.dumps(queue, indent=2), encoding="utf-8")
+                atomic_write(CONTROL_FILE, json.dumps(queue, indent=2))
             else:
                 CONTROL_FILE.unlink(missing_ok=True)
             return cmd

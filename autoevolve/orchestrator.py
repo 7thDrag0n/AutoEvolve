@@ -17,13 +17,19 @@ from __future__ import annotations
 import logging
 import time
 import traceback
-from datetime import datetime
+import threading
+import queue
+import hashlib
+import re
+from functools import wraps
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
 from .utils import (
-    cfg, load_config, local_str, append_log,
+    cfg, load_config, local_str, append_log, as_utc,
     write_state, read_state, consume_control,
+    CONTROL_EVENT,
 )
 from .harvester import Harvester
 from .improver  import LLMImprover
@@ -38,12 +44,21 @@ from .strategy_template import baseline_template
 logger = logging.getLogger("autoevolve.orchestrator")
 
 
+def _serialized(method):
+    @wraps(method)
+    def call(self, *args, **kwargs):
+        with self._operation_lock:
+            return method(self, *args, **kwargs)
+    return call
+
+
 class Orchestrator:
     """
     Main event loop.  main.py calls _tick() in a loop.
     """
 
     MAX_FIX_ATTEMPTS = 5
+    _operation_lock = threading.RLock()
 
     def __init__(self, monitor=None):
         self.harvester   = Harvester()
@@ -54,7 +69,8 @@ class Orchestrator:
         self.ft          = FTManager()
         self._monitor    = monitor
         if monitor is not None:
-            monitor.on_strategy_error = self._handle_strategy_error
+            monitor.on_strategy_error = self._queue_strategy_error
+            monitor.on_strategy_healthy = self._strategy_healthy
 
         self._paused:         bool             = False
         self._monitoring:     bool             = False
@@ -67,11 +83,29 @@ class Orchestrator:
         self._last_error_sig: str  = ""
         self._last_open_trade: datetime = datetime.now().astimezone()  # last time an open trade was seen
         self._evolving:       bool     = False  # True while LLM call in progress
+        self._stop_event = threading.Event()
+        self._wake_tick = threading.Event()
+        self._worker_controls = queue.Queue()
+        self._control_worker_active = False
 
         self._ensure_baseline()
 
         # Read persistent desired states (survive restarts)
         stale = read_state()
+        self._pending_error = stale.get("pending_strategy_error")
+        self._fix_attempts = stale.get("ft_error_count", 0)
+        self._last_error_sig = stale.get("ft_error_signature", "")
+        self._repair_verified = False
+        self._repair_verify_after = stale.get("ft_fix_verify_after")
+        saved_gen = stale.get("current_gen")
+        if isinstance(saved_gen, int) and self.checkpoints.load_code(saved_gen):
+            self._current_gen = saved_gen
+        # Resume evaluation and cooldown using the persisted deployment window.
+        if stale.get("current_gen") == self._current_gen:
+            self._deploy_at = stale.get("deploy_at")
+            self._monitoring = bool(stale.get("monitoring") and self._deploy_at)
+        if stale.get("last_evo_at"):
+            self._last_evo = as_utc(stale["last_evo_at"])
         ft_desired     = stale.get("ft_desired",     "stopped")
         evolve_desired = stale.get("evolve_desired", "stopped")
 
@@ -88,16 +122,16 @@ class Orchestrator:
 
         write_state({
             "current_gen":    self._current_gen,
-            "status":         "running" if not self._paused else "paused",
+            "status":         "paused" if self._paused else "monitoring" if self._monitoring else "running",
             "paused":         self._paused,
-            "monitoring":     False,
+            "monitoring":     self._monitoring,
             "ft_running":     ft_actually_running,
             "ft_pid":         restored_ft_pid,
             "ft_status":      "stopped" if not ft_actually_running else "running",
             "ft_started_at":  restored_ft_started_at,
             "ft_error":       None,
             "ft_error_full":  None,
-            "ft_error_count": 0,
+            "ft_error_count": self._fix_attempts,
             "ft_desired":     ft_desired,
             "evolve_desired": evolve_desired,
             "orch_started":   local_str(),
@@ -108,9 +142,9 @@ class Orchestrator:
         if ft_actually_running and not restored_ft_started_at:
             write_state({"ft_started_at": local_str()})
 
-        if ft_desired == "running" and not ft_actually_running:
-            append_log("INFO", "ft_desired=running — auto-starting FreqTrade on restart")
-            self.ft.start()
+        self._start_ft_on_run = ft_desired == "running" and not ft_actually_running
+        if self._start_ft_on_run:
+            append_log("INFO", "FreqTrade auto-start scheduled for the control worker")
         elif ft_desired == "running" and ft_actually_running:
             append_log("INFO", "ft_desired=running — FreqTrade already running, not restarting")
 
@@ -121,7 +155,11 @@ class Orchestrator:
     # ── Main loop ──────────────────────────────────────────────
     def run(self, poll: int = 60) -> None:
         append_log("INFO", f"AutoEvolve loop started (poll={poll}s)")
-        while True:
+        self._control_worker_active = True
+        self._control_thread = threading.Thread(target=self._control_loop, daemon=True, name="control-worker")
+        self._control_thread.start()
+        while not self._stop_event.is_set():
+            self._wake_tick.clear()
             try:
                 self._tick()
             except KeyboardInterrupt:
@@ -131,24 +169,67 @@ class Orchestrator:
                 logger.error(msg, exc_info=True)
                 append_log("ERROR", msg)
             write_state({"orch_alive": local_str()})  # heartbeat — written even during LLM
-            time.sleep(poll)
+            self._wake_tick.wait(poll)
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._wake_tick.set()
+        CONTROL_EVENT.set()
+        worker = getattr(self, "_control_thread", None)
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout=2)
+
+    def _control_loop(self) -> None:
+        while not self._stop_event.is_set():
+            CONTROL_EVENT.clear()
+            try:
+                cmd = consume_control()
+                if cmd:
+                    if cmd.get("action") in ("force_evolve", "rollback", "reload_config"):
+                        self._worker_controls.put(cmd)
+                        self._wake_tick.set()
+                    else:
+                        self._handle_control(cmd)
+                    continue
+                if getattr(self, "_start_ft_on_run", False):
+                    self._start_ft_on_run = False
+                    if read_state().get("ft_desired") == "running":
+                        self.ft.start()
+                    continue
+            except Exception as exc:
+                append_log("ERROR", f"Control command failed: {exc}")
+            CONTROL_EVENT.wait(0.5)
 
     # ── Single tick (called by main.py every poll seconds) ────
+    @_serialized
     def _tick(self) -> None:
         load_config()
         write_state({"orch_alive": local_str()})
         self._handle_control()
+        pending = getattr(self, "_pending_error", None)
+        if pending:
+            self._pending_error = None
+            write_state({"pending_strategy_error": None})
+            source_gen = pending.pop("source_gen", self._current_gen)
+            if source_gen == self._current_gen and read_state().get("ft_desired", "running") == "running":
+                self._handle_strategy_error(**pending)
+                return
+        if getattr(self, "_repair_verified", False):
+            self._repair_verified = False
+            self._fix_attempts = 0
+            self._last_error_sig = ""
+            write_state({"ft_error_count": 0, "ft_error_signature": "", "ft_error": None, "ft_error_full": None})
 
         ft_running = self.ft.is_running()
         write_state({"ft_running": ft_running})
 
         # ── Always refresh metrics regardless of state ───────────
         # (paused and monitoring both previously skipped this, leaving dashboard stale)
-        _snap_always = self.harvester.snapshot()
+        _snap_always = self._snapshot()
         write_state({
             "total_trades":  _snap_always.get("total_closed", 0),
             "open_trades":      _snap_always.get("total_open", 0),
-            "open_trades_list": self._merge_open_profits(_snap_always.get("open_list", [])),
+            "open_trades_list": _snap_always.get("open_list", []),
             "metrics":       _snap_always.get("metrics", {}),
             "recent_trades": [t for t in _snap_always.get("recent", []) if not t.get("open", False)],
             "snapshot_at":   local_str(),
@@ -162,12 +243,12 @@ class Orchestrator:
         if _dd_pct_always > 0:
             _always_metrics   = _snap_always.get("metrics", {})
             _always_closed    = round(float(_always_metrics.get("current_pnl") or 0.0), 4)
-            _always_open_list = self.deployer.ft.api_open_trade_profits()
-            _always_open      = round(sum(t.get("profit_abs", 0.0) for t in _always_open_list), 4)
-            _always_total     = round(_always_closed + _always_open, 4)
+            _always_open      = _snap_always.get("open_pnl")
+            _always_open      = float(_always_open) if _always_open is not None else None
+            _always_total     = round(_always_closed + _always_open, 4) if _always_open is not None else None
             _always_threshold = round(_always_closed * (1 - _dd_pct_always / 100.0), 4)
             _always_total_cnt = _snap_always.get("total_closed", 0)
-            if _always_closed > 0 and _always_open < 0:
+            if _always_closed > 0 and _always_open is not None and _always_open < 0:
                 _always_disp_pct = round(-_always_open / _always_closed * 100, 2)
             else:
                 _always_disp_pct = 0.0
@@ -178,8 +259,8 @@ class Orchestrator:
                 "dd_open_pnl":      _always_open,
                 "dd_total_pnl":     _always_total,
                 "dd_threshold_val": _always_threshold,
-                "dd_display_pct":   _always_disp_pct if _always_total_cnt >= _dd_min_always else None,
-                "trades_min":       _dd_min_always,
+                "dd_display_pct":   _always_disp_pct if _always_total_cnt >= _dd_min_always and _always_open is not None else None,
+                "dd_trades_total":  _always_total_cnt,
             }})
 
         if self._paused:
@@ -194,14 +275,14 @@ class Orchestrator:
             return
 
         # ── Evolution trigger ──────────────────────────────────
-        threshold  = cfg("trigger", "consecutive_losses",        default=3)
+        loss_threshold = cfg("trigger", "consecutive_losses", default=3)
         min_t      = cfg("trigger", "min_trades_before_trigger", default=10)
         cooldown   = cfg("trigger", "cooldown_minutes",          default=60)
         dd_pct     = cfg("trigger", "profit_drawdown_pct",        default=0)
         dd_min     = cfg("trigger", "profit_drawdown_min_trades", default=5)
         idle_min   = cfg("trigger", "idle_trigger_minutes",       default=0)
 
-        snap   = _snap_always
+        snap = self._snapshot(self._deploy_at) if self._deploy_at else _snap_always
         losses = snap.get("consecutive_losses", 0)
         total  = snap.get("total_closed", 0)
 
@@ -220,9 +301,9 @@ class Orchestrator:
             "status":               "running",
             "current_gen":          self._current_gen,
             "consecutive_losses":   losses,
-            "trigger_threshold":    threshold,
-            "total_trades":         total,
-            "metrics":              snap.get("metrics", {}),
+            "trigger_threshold":    loss_threshold,
+            "evaluation_total_trades": total,
+            "evaluation_metrics":   snap.get("metrics", {}),
             "snapshot_at":          local_str(),
             "cooldown_remaining":   cooldown_remaining,
             "last_evo_at":          self._last_evo.isoformat() if self._last_evo else None,
@@ -231,7 +312,7 @@ class Orchestrator:
                 "cooldown_remaining_min": cooldown_remaining,
                 "cooldown_total_min":     cooldown,
                 "loss_current":           losses,
-                "loss_threshold":         threshold,
+                "loss_threshold":         loss_threshold,
                 "trades_total":           total,
                 "trades_needed":          max(0, min_t - total),
                 "loss_min_trades":        min_t,
@@ -266,7 +347,7 @@ class Orchestrator:
         last_entry_str = snap.get("last_entry_date", "")
         if last_entry_str:
             try:
-                last_entry_dt = datetime.fromisoformat(last_entry_str).astimezone()
+                last_entry_dt = as_utc(last_entry_str)
                 if last_entry_dt > self._last_open_trade:
                     self._last_open_trade = last_entry_dt
             except Exception:
@@ -302,7 +383,7 @@ class Orchestrator:
                 else:
                     msg = (f"IDLE TRIGGER: no new trade entry for "
                            f"{idle_elapsed:.1f} min (threshold={idle_minutes}) "
-                           f"-> evolving gen {self._current_gen} -> {self._current_gen + 1}")
+                           f"-> evolving from gen {self._current_gen}")
                     logger.warning(msg); append_log("WARNING", msg)
                     self.journal.record(EV_TRIGGERED, self._current_gen,
                                         {"reason": "idle", "idle_minutes": idle_elapsed,
@@ -331,37 +412,32 @@ class Orchestrator:
         #   TRIGGER when: total_pnl < threshold
         #
         # Intuition: open losses must eat more than dd_pct% of closed profits to fire.
-        # Works correctly in all cases:
-        #   closed=+10, open=-6  → total=+4 < threshold=+5  → TRIGGER (50%)
-        #   closed=+10, open=-4  → total=+6 > threshold=+5  → no trigger
-        #   closed=+10, open=+6  → total=+16 > threshold=+5 → no trigger
-        #   closed=-10, open=+6  → total=-4 > threshold=-15 → no trigger
-        #   closed=-2,  open=-1  → total=-3 < threshold=-1  → TRIGGER
+        # Requires positive closed profit and available open PnL.
         if dd_pct > 0:
             metrics      = snap.get("metrics", {})
             closed_pnl   = round(float(metrics.get("current_pnl") or 0.0), 4)
-            open_profits = self.deployer.ft.api_open_trade_profits()
-            open_pnl     = round(sum(t.get("profit_abs", 0.0) for t in open_profits), 4)
-            total_pnl    = round(closed_pnl + open_pnl, 4)
-            threshold    = round(closed_pnl * (1 - dd_pct / 100.0), 4)
+            open_pnl = snap.get("open_pnl")
+            total_pnl = round(closed_pnl + open_pnl, 4) if open_pnl is not None else None
+            pnl_floor = round(closed_pnl * (1 - dd_pct / 100.0), 4)
 
             # Display pct: when closed > 0, show how much open losses eat into it.
             # Formula: -open_pnl / closed_pnl * 100  (positive = losing ground)
-            if closed_pnl > 0 and open_pnl < 0:
+            if closed_pnl > 0 and open_pnl is not None and open_pnl < 0:
                 dd_display_pct = round(-open_pnl / closed_pnl * 100, 2)
             else:
                 dd_display_pct = 0.0
 
-            triggered = (total >= dd_min and total_pnl < threshold and cooldown_remaining == 0)
+            triggered = (total >= dd_min and closed_pnl > 0 and total_pnl is not None
+                         and total_pnl < pnl_floor and cooldown_remaining == 0)
 
             _dd_status = {
                 "dd_threshold_pct": dd_pct,
                 "dd_closed_pnl":    closed_pnl,
                 "dd_open_pnl":      open_pnl,
                 "dd_total_pnl":     total_pnl,
-                "dd_threshold_val": threshold,
-                "dd_display_pct":   dd_display_pct if total >= dd_min else None,
-                "trades_min":       dd_min,
+                "dd_threshold_val": pnl_floor,
+                "dd_display_pct":   dd_display_pct if total >= dd_min and open_pnl is not None else None,
+                "dd_trades_total":  total,
                 "dd_trigger_ready": triggered,
             }
             write_state({"trigger_status": {
@@ -369,16 +445,16 @@ class Orchestrator:
                 **_dd_status,
             }})
 
-            if total >= dd_min and total_pnl < threshold and not _in_cooldown():
+            if triggered:
                 reason = f"profit_drawdown_open_erased_{dd_pct}pct_of_closed"
-                msg = (f"TRIGGER: profit drawdown — total {total_pnl:.4f} < threshold {threshold:.4f} "
+                msg = (f"TRIGGER: profit drawdown — total {total_pnl:.4f} < threshold {pnl_floor:.4f} "
                        f"(closed={closed_pnl:.4f} open={open_pnl:.4f} dd_pct={dd_pct}%) "
-                       f"-> evolving gen {self._current_gen} -> {self._current_gen + 1}")
+                       f"-> evolving from gen {self._current_gen}")
                 logger.warning(msg); append_log("WARNING", msg)
                 self.journal.record(EV_TRIGGERED, self._current_gen, {
                     "reason": reason,
                     "closed_pnl": closed_pnl, "open_pnl": open_pnl,
-                    "total_pnl": total_pnl, "threshold": threshold,
+                    "total_pnl": total_pnl, "threshold": pnl_floor,
                     "metrics": snap.get("metrics", {}),
                 })
                 self._evolve(snap, reason)
@@ -394,10 +470,10 @@ class Orchestrator:
         if _in_cooldown():
             return
 
-        if losses >= threshold:
+        if losses >= loss_threshold:
             reason = f"{losses}_consecutive_losses"
             msg = (f"TRIGGER: {losses} consecutive losses "
-                   f"-> evolving gen {self._current_gen} -> {self._current_gen + 1}")
+                   f"-> evolving from gen {self._current_gen}")
             logger.warning(msg); append_log("WARNING", msg)
             self.journal.record(EV_TRIGGERED, self._current_gen,
                                 {"losses": losses, "metrics": snap.get("metrics", {})})
@@ -407,13 +483,37 @@ class Orchestrator:
         # (drawdown trigger now runs earlier, before trade gate)
 
     # ── Strategy error handler (called from ft_monitor.py too) ─
+    def _queue_strategy_error(self, excerpt: str, crashed: bool = False) -> None:
+        pending = {"excerpt": excerpt, "crashed": crashed, "source_gen": self._current_gen}
+        if pending != getattr(self, "_pending_error", None):
+            self._repair_verified = False
+            self._pending_error = pending
+            write_state({"pending_strategy_error": pending})
+
+    def _strategy_healthy(self) -> None:
+        after = getattr(self, "_repair_verify_after", None)
+        if after and datetime.now(timezone.utc) < as_utc(after):
+            return
+        if self._fix_attempts and not getattr(self, "_pending_error", None):
+            self._repair_verified = True
+
+    @_serialized
     def _handle_strategy_error(self, excerpt: str, crashed: bool = False) -> None:
+        try:
+            self._repair_strategy_error(excerpt, crashed)
+        finally:
+            if read_state().get("status") == "fixing_ft_error":
+                write_state({"status": "repair_failed"})
+
+    def _repair_strategy_error(self, excerpt: str, crashed: bool = False) -> None:
         """
         Called by FTHealthMonitor when a strategy-caused error is detected.
         Calls the LLM to fix the code and redeploys.
         Retries up to MAX_FIX_ATTEMPTS before giving up.
         """
-        sig = excerpt[:120]
+        exceptions = re.findall(r"(?m)^\s*[A-Za-z_]*(?:Error|Exception):[^\n]*", excerpt)
+        stable = exceptions[-1] if exceptions else re.sub(r"\d{4}-\d{2}-\d{2}\s+[\d:,.+ -]+", "", excerpt)
+        sig = hashlib.sha256(stable.strip().encode()).hexdigest()
         if sig == self._last_error_sig:
             if self._fix_attempts >= self.MAX_FIX_ATTEMPTS:
                 msg = (f"❌ Max FT error fix attempts "
@@ -431,6 +531,7 @@ class Orchestrator:
             "ft_error":       excerpt[:300],      # short version for pill
             "ft_error_full":  excerpt,             # full for error panel
             "ft_error_count": self._fix_attempts,
+            "ft_error_signature": sig,
         })
 
         crash_or_live = "crashed" if crashed else "running but erroring"
@@ -443,7 +544,7 @@ class Orchestrator:
             append_log("ERROR", "Cannot load strategy code for error fix")
             return
 
-        perf = self.harvester.snapshot()
+        perf = self._snapshot(self._deploy_at)
         perf["ft_error_context"] = {
             "error_excerpt": excerpt,
             "ft_state":      crash_or_live,
@@ -477,18 +578,16 @@ class Orchestrator:
         # (e.g. D:/Python/freqtrade) in re.sub replacement strings cause re.error
         safe_excerpt = excerpt[:120].replace("\\", "/").replace("\r", "").replace("\n", " ")
         changelog = f"Auto-fix gen {broken_gen} (attempt {self._fix_attempts}): {safe_excerpt}"
-        self.deployer.deploy(new_code, broken_gen, perf, "ft_error_fix", changelog)
+        if not self.deployer.deploy(new_code, broken_gen, perf, "ft_error_fix", changelog):
+            append_log("ERROR", f"FT error fix deployment failed for gen {broken_gen}")
+            return
         # _current_gen stays the same — we fixed the broken gen, not created a new one
-        self._fix_attempts   = 0
-        self._last_error_sig = ""
-
-        time.sleep(5)
-        if crashed:
-            self.ft.start()
-        else:
-            ok = self.ft.api_reload()
-            if not ok:
-                self.ft.restart()
+        self._deploy_at = read_state().get("deploy_at") or self._deploy_at
+        self._monitoring = True
+        timeframe = getattr(self.improver, "last_validated_timeframe", "15m")
+        match = re.fullmatch(r"(\d+)([smhdw])", timeframe) if isinstance(timeframe, str) else None
+        seconds = int(match[1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}[match[2]] if match else 900
+        self._repair_verify_after = (datetime.now(timezone.utc) + timedelta(seconds=max(90, seconds) + 30)).isoformat()
 
         self.journal.record(EV_FT_ERR_FIXED, broken_gen, {
             "metrics":       perf.get("metrics", {}),
@@ -496,51 +595,28 @@ class Orchestrator:
             "error_excerpt": excerpt[:200],
             "attempt":       self._fix_attempts,
         })
-        # Advance the log scan offset so the next health check won't
-        # re-detect the error we just fixed from the same log file
-        new_log_offset = 0
-        try:
-            from .utils import ft_log_path as _flp
-            lf = _flp()
-            if lf.exists():
-                new_log_offset = lf.stat().st_size
-        except Exception:
-            pass
-
         write_state({
             "status":            "running",
             "current_gen":       broken_gen,
             "ft_error":          None,
             "ft_error_full":     None,
-            "ft_error_count":    0,
-            "ft_log_scan_from":  new_log_offset,
+            "ft_error_count":    self._fix_attempts,
+            "monitoring": True,
+            "ft_fix_verify_after": self._repair_verify_after,
         })
         append_log("INFO",
             f"✅ FT error fix deployed gen {broken_gen} — resuming…")
 
     # ── Evolution ──────────────────────────────────────────────
-    def _merge_open_profits(self, open_list: list) -> list:
-        """Enrich open trade list with current unrealized profit from FT REST API."""
-        if not open_list:
-            return open_list
-        try:
-            profits = self.deployer.ft.api_open_trade_profits()
-            by_pair = {p["pair"]: p for p in profits}
-            for t in open_list:
-                p = by_pair.get(t["pair"], {})
-                t["profit_pct"] = p.get("profit_pct")
-                t["profit_abs"] = p.get("profit_abs")
-        except Exception:
-            pass
-        return open_list
+    def _snapshot(self, since: Optional[str] = None) -> dict:
+        """Use one complete DB snapshot and attach explicitly available live PnL."""
+        profits = self.deployer.ft.api_open_trade_profits() if self.harvester.open_trade_count() else []
+        return self.harvester.snapshot(since=since, open_profits=profits)
 
+    @_serialized
     def _evolve(self, snap: dict, reason: str) -> None:
-        # Snapshot metrics right now — before DB wipe clears the data.
-        # This ensures checkpoint records the actual performance that caused the trigger.
-        fresh = self.harvester.snapshot()
-        if fresh.get("metrics"):
-            snap = dict(snap)
-            snap["metrics"] = fresh["metrics"]
+        # Refresh the entire evaluation snapshot before recording the trigger context.
+        snap = {**snap, **self._snapshot(self._deploy_at)}
         if self._evolving:
             append_log("WARNING", "Evolution already in progress — skipping")
             return
@@ -563,7 +639,7 @@ class Orchestrator:
             return
 
         snap["evolution_history"] = self.journal.history_for_llm()
-        new_gen = self._current_gen + 1
+        new_gen = self.checkpoints.next_gen()
         append_log("INFO", f"Calling LLM for generation {new_gen}...")
         write_state({"status": "evolving", "evolving_to_gen": new_gen})
 
@@ -588,41 +664,38 @@ class Orchestrator:
                                            llm_model=llm_model, llm_provider=llm_provider)
 
         if deployed:
-            # Reset DB so fresh gen starts with clean trade history
-            self.ft.reset_database()
+            # Keep the ledger intact. Generation evaluation uses a timestamp window.
 
-            now = local_str()
+            now = read_state().get("deploy_at") or local_str()
 
-            # Reset session timestamp so consecutive_losses only counts
-            # trades closed after the DB wipe — not the now-deleted history
-            write_state({"ft_started_at": now})
-
-            # Reset all in-memory trigger state so nothing carries over from pre-wipe
+            # Start a new evaluation window while retaining the account ledger.
             self._current_gen     = new_gen
             self._deploy_at       = now
+            self._last_evo = as_utc(now)
             self._monitoring      = True
             self._fix_attempts    = 0
             self._last_error_sig  = ""
             self._last_open_trade = datetime.now().astimezone()  # idle clock starts fresh
-            # no equity-peak state to reset — drawdown comes from /api/v1/profit
 
             dd_pct  = cfg("trigger", "profit_drawdown_pct",        default=0)
             dd_min  = cfg("trigger", "profit_drawdown_min_trades", default=5)
-            min_t   = cfg("trigger", "min_trades",                 default=10)
+            min_t   = cfg("trigger", "min_trades_before_trigger", default=10)
             idle_min = cfg("trigger", "idle_trigger_minutes",      default=0)
             cooldown = cfg("trigger", "cooldown_minutes",          default=60)
 
             write_state({
                 "status":            "monitoring",
                 "monitoring":         True,
+                "evaluation_metrics": {},
+                "evaluation_total_trades": 0,
                 "current_gen":        new_gen,
                 "deploy_at":          self._deploy_at,
+                "last_evo_at":        self._last_evo.isoformat(),
                 "last_changelog":     changelog,
                 "evolving_to_gen":    None,
                 "ft_error":           None,
                 "ft_error_full":      None,
                 "ft_error_count":     0,
-                "total_trades":       0,
                 "consecutive_losses": 0,
                 "waiting_for_trades": min_t,
                 # Reset trigger status panel to clean post-wipe values
@@ -630,7 +703,7 @@ class Orchestrator:
                     "cooldown_remaining_min": cooldown,
                     "cooldown_total_min":     cooldown,
                     "loss_current":           0,
-                    "loss_threshold":         cfg("trigger", "loss_threshold", default=3),
+                    "loss_threshold":         cfg("trigger", "consecutive_losses", default=3),
                     "trades_total":           0,
                     "trades_needed":          min_t,
                     "trades_min":             min_t,
@@ -665,45 +738,57 @@ class Orchestrator:
         n     = cfg("rollback", "evaluate_after_n_trades", default=5)
         post  = self.harvester.trades_since(self._deploy_at or "")
         count = post.get("count", 0)
-        write_state({"monitoring_trades": count, "monitoring_target": n})
+        write_state({"monitoring_trades": count, "monitoring_target": n,
+                     "evaluation_metrics": post.get("metrics", {}),
+                     "evaluation_total_trades": count})
 
 
         # Monitoring timeout: if no trades for too long, exit monitoring and re-enable idle trigger
         monitor_timeout = cfg("rollback", "monitoring_timeout_minutes", default=60)
         if self._deploy_at and monitor_timeout > 0:
-            from datetime import datetime
             try:
                 from .utils import local_now
                 deploy_dt = datetime.fromisoformat(self._deploy_at.replace(" +", "+").replace(" -", "-"))
                 elapsed_min = (local_now() - deploy_dt).total_seconds() / 60
             except Exception:
                 elapsed_min = 0
-            if elapsed_min >= monitor_timeout and count == 0:
+            if elapsed_min >= monitor_timeout and count < n:
                 append_log("WARNING",
-                    f"Monitoring timeout ({monitor_timeout}min) with 0 trades — "
+                    f"Monitoring timeout ({monitor_timeout}min) with {count}/{n} trades — "
                     f"exiting monitoring, resetting idle timer")
                 self._monitoring = False
                 self._last_open_trade = local_now()  # reset idle clock
-                write_state({"monitoring": False, "monitoring_trades": 0, "status": "running"})
+                write_state({"monitoring": False, "monitoring_trades": count, "status": "running",
+                             "evaluation_outcome": "insufficient_trades"})
                 return
 
         if count < n:
+            return
+        metrics = post.get("metrics", {})
+        if metrics.get("max_drawdown") is None or metrics.get("win_rate") is None:
+            write_state({"status": "evaluation_incomplete", "evaluation_outcome": "missing_metrics"})
             return
 
         append_log("INFO",
             f"Rollback evaluation: gen {self._current_gen} after {count} trades")
 
         if self.deployer.should_rollback(post):
-            prev = self._current_gen - 1
-            self.deployer.rollback(prev)
+            prev = read_state().get("parent_gen")
+            if prev is None:
+                prev = self._current_gen - 1
+            if not self.deployer.rollback(prev):
+                return
+            self.checkpoints.save_evaluation(self._current_gen, post.get("metrics", {}), "rolled_back")
             self.journal.record(EV_ROLLED_BACK, self._current_gen, {
                 "rolled_back_to": prev,
                 "metrics":        post.get("metrics", {}),
                 "reason":         "performance_below_threshold",
             })
             self._current_gen = prev
-            write_state({"current_gen": prev})
+            self._deploy_at = local_str()
+            write_state({"current_gen": prev, "deploy_at": self._deploy_at})
         else:
+            self.checkpoints.save_evaluation(self._current_gen, post.get("metrics", {}), "confirmed")
             append_log("INFO",
                 f"✅ Gen {self._current_gen} confirmed after {count} trades")
             self.journal.record(EV_CONFIRMED, self._current_gen,
@@ -715,11 +800,23 @@ class Orchestrator:
                      "status": "running"})
 
     # ── Control commands ───────────────────────────────────────
-    def _handle_control(self) -> None:
-        cmd = consume_control()
+    def _handle_control(self, cmd: Optional[dict] = None) -> None:
+        if cmd is None:
+            if getattr(self, "_control_worker_active", False):
+                try:
+                    cmd = self._worker_controls.get_nowait()
+                except queue.Empty:
+                    return
+            else:
+                cmd = consume_control()
         if not cmd:
             return
         action = cmd.get("action", "")
+        if action in ("start_ft", "stop_ft", "restart_ft"):
+            latest = read_state().get("ft_control_id")
+            if cmd.get("id") and latest != cmd["id"]:
+                append_log("INFO", f"Superseded control command skipped: {action}")
+                return
         append_log("INFO", f"Control command: {action}")
 
         if action == "pause":
@@ -734,11 +831,14 @@ class Orchestrator:
         elif action == "rollback":
             gen = cmd.get("generation", self._current_gen - 1)
             if gen >= 1:
-                self.deployer.rollback(gen)
+                if not self.deployer.rollback(gen):
+                    return
                 self.journal.record(EV_ROLLED_BACK, self._current_gen,
                                     {"rolled_back_to": gen, "reason": "manual"})
                 self._current_gen    = gen
                 self._monitoring     = False
+                self._deploy_at = local_str()
+                write_state({"monitoring": False, "deploy_at": self._deploy_at})
                 self._fix_attempts   = 0
                 self._last_error_sig = ""
         elif action == "reload_config":
@@ -750,7 +850,7 @@ class Orchestrator:
             _min_t      = cfg("trigger", "min_trades_before_trigger", default=10)
             _cooldown   = cfg("trigger", "cooldown_minutes",          default=60)
             _idle       = cfg("trigger", "idle_trigger_minutes",      default=0)
-            _mon_target   = cfg("rollback", "trades_to_confirm",        default=5)
+            _mon_target   = cfg("rollback", "evaluate_after_n_trades", default=5)
             _dd_pct       = cfg("trigger", "profit_drawdown_pct",        default=0)
             _dd_min       = cfg("trigger", "profit_drawdown_min_trades", default=5)
             _cd_rem = 0
@@ -772,18 +872,26 @@ class Orchestrator:
                 "monitoring_target": _mon_target,
             })
         elif action == "start_ft":
-            write_state({"ft_desired": "running"})
+            if not cmd.get("id"):
+                write_state({"ft_desired": "running"})
             self.ft.start()
         elif action == "stop_ft":
-            write_state({"ft_desired": "stopped"})
-            self.ft.stop()
+            if not cmd.get("id"):
+                write_state({"ft_desired": "stopped"})
+            if not self.ft.stop():
+                write_state({"ft_status": "stop_failed"})
+                return
             self._fix_attempts   = 0
             self._last_error_sig = ""
             write_state({"ft_status": "stopped", "ft_error": None,
                          "ft_pid": None, "ft_running": False})
         elif action == "restart_ft":
+            if not cmd.get("id"):
+                write_state({"ft_desired": "running"})
             self.ft.restart()
         elif action == "reload_ft":
+            if read_state().get("ft_desired") != "running":
+                return
             ok = self.ft.api_reload()
             if not ok:
                 self.ft.restart()

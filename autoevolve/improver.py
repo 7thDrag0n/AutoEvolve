@@ -16,13 +16,17 @@ Config keys (all under llm:):
 from __future__ import annotations
 
 import json
+import ast
+import subprocess
+import tempfile
+from pathlib import Path
 import logging
 import os
 import re
 import time
 from typing import Optional
 
-from .utils import cfg, append_log, read_state, local_str, BASE_DIR
+from .utils import cfg, append_log, read_state, local_str, BASE_DIR, STATE_DIR, ft_python, read_ft_config
 
 logger = logging.getLogger("autoevolve.improver")
 IMPROVER_VERSION = "v3-two-step"
@@ -73,6 +77,7 @@ Your job is to diagnose what is WRONG and choose the single best improvement for
 THINK STEP BY STEP:
 1. Identify the PRIMARY metric failure (worst vs target).
 2. Find the likely ROOT CAUSE by looking at exit_reasons, pair_stats, patterns.
+   Treat causes as hypotheses: this analysis step has metrics, without source code.
 3. Select ONE concept from the APPROVED TECHNIQUES list below that would address the root cause.
 4. Explain in 3-5 sentences: what is broken, why, and exactly what to change.
 5. Assess risk: what could go wrong with this change.
@@ -203,15 +208,17 @@ def _select_mode(perf: dict, history: str) -> str:
     # Auto: look at recent performance
     m  = perf.get("metrics", {})
     wr = m.get("win_rate",      0)
-    pf = m.get("profit_factor", 0)
-    dd = m.get("max_drawdown",  1)
+    pf = m.get("profit_factor")
+    if pf is None:
+        pf = float("inf") if m.get("profit_factor_no_losses") else 0
+    dd = m.get("max_drawdown")
     targets = cfg("optimization", "targets", default={})
     wr_t = targets.get("win_rate",      0.52)
     pf_t = targets.get("profit_factor", 1.8)
     dd_t = targets.get("max_drawdown",  0.10)
 
-    badly_off = (wr < wr_t * 0.8) or (pf < 1.0) or (dd > dd_t * 1.5)
-    on_target = (wr >= wr_t) and (pf >= pf_t) and (dd <= dd_t)
+    badly_off = (wr < wr_t * 0.8) or (pf < 1.0) or (dd is not None and dd > dd_t * 1.5)
+    on_target = (wr >= wr_t) and (pf >= pf_t) and (dd is not None and dd <= dd_t)
 
     if badly_off:
         return "conservative"
@@ -241,71 +248,86 @@ def _format_concepts(concepts: list[str], gen: int) -> str:
 
 
 def _trim_perf(perf: dict, max_chars: int = 4000) -> str:
-    m = perf.get("metrics", {})
-    # Include top 5 worst pairs by total pnl
-    pair_stats = m.get("pair_stats") or perf.get("metrics", {}).get("pair_stats", {})
-    worst_pairs = {}
-    if isinstance(pair_stats, dict):
-        sorted_pairs = sorted(pair_stats.items(), key=lambda x: x[1].get("total", 0))
-        worst_pairs = dict(sorted_pairs[:5])
-
-    # Trade history — controlled by config flag and count limit
-    include_trades = cfg("llm", "include_trade_history", default=True)
-    max_trades     = cfg("llm", "trade_history_count",   default=20)
-    recent_trades  = []
-    if include_trades and max_trades > 0:
-        all_recent = perf.get("recent", [])
-        # all_recent is already sorted oldest→newest (open_date asc) by harvester.
-        # Slice the last max_trades entries (most recent by open_date).
-        for t in all_recent[-max_trades:]:
-            entry = {
-                "pair":       t.get("pair", ""),
-                "open":       t.get("open", False),   # True = still open
-                "dir":        "short" if t.get("is_short") else "long",
-                "lev":        t.get("leverage", 1),
-                "pct":        t.get("profit_pct"),    # None for open trades
-                "abs":        t.get("profit_abs"),    # None for open trades
-                "dur_min":    t.get("duration_min"),
-                "entry":      t.get("enter_tag", ""),
-                "exit":       t.get("exit_reason"),   # None for open trades
-                "sl_pct":     t.get("stop_loss_pct"),
-                "open_date":  t.get("open_date", ""),
-            }
-            if not t.get("open", False):
-                entry["close_date"] = t.get("close_date", "")
-            recent_trades.append(entry)
-
+    """Prioritize complete records. Core metrics and repair context are mandatory."""
+    metrics = perf.get("metrics", {})
     slim = {
-        "total_closed":       perf.get("total_closed"),
-        "total_open":         perf.get("total_open"),
-        "consecutive_losses": perf.get("consecutive_losses"),
-        "metrics": {
-            k: m.get(k) for k in [
-                "win_rate", "profit_factor", "sharpe", "sortino",
-                "max_drawdown", "total_pnl", "expectancy",
-                "avg_win", "avg_loss", "long_wr", "short_wr",
-            ]
-        },
-        "exit_reasons": m.get("exit_reasons", {}),
-        "worst_5_pairs": worst_pairs,
-        "patterns":      perf.get("patterns", {}),
+        "total_closed": perf.get("total_closed", 0),
+        "total_open": perf.get("total_open", 0),
+        "consecutive_losses": perf.get("consecutive_losses", 0),
+        "evaluation_since": perf.get("evaluation_since"),
+        "units": {"money": "stake_currency", "ratios": "decimal",
+                  "pct": "percent_of_trade_stake", "dates": "UTC"},
+        "metrics": {key: metrics.get(key) for key in (
+            "metric_version", "initial_capital", "drawdown_basis", "risk_basis",
+            "risk_samples", "risk_interval_minutes", "risk_includes_current_open_pnl",
+            "win_rate", "profit_factor", "profit_factor_no_losses",
+            "sharpe", "sortino", "max_drawdown", "total_pnl", "gross_profit", "gross_loss",
+            "expectancy", "expectancy_abs", "avg_win", "avg_loss", "long_wr", "short_wr")},
+        "open_pnl": perf.get("open_pnl"),
+        "open_profit_available": perf.get("open_profit_available", False),
+        "carryover_open": perf.get("carryover_open", 0),
+        "carryover_closed_pnl": perf.get("carryover_closed_pnl", 0),
+        "details_omitted": [],
     }
-    if recent_trades:
-        slim["trades"] = recent_trades   # replaces old "recent_5"
     if "ft_error_context" in perf:
         slim["ft_error_context"] = perf["ft_error_context"]
-    text = json.dumps(slim, indent=2)
-    if len(text) > max_chars:
-        text = text[:max_chars] + "\n  ...(truncated)"
-    return text
+
+    def serialize():
+        return json.dumps(slim, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+    # Reserve room for omission notices before adding optional details.
+    detail_budget = max_chars - 180
+    pair_stats = metrics.get("pair_stats", {})
+    worst = sorted(pair_stats.items(),
+                   key=lambda item: item[1].get("total_pnl", item[1].get("total_pct", 0)))[:5]
+    sections = {
+        "worst_5_pairs": dict(worst),
+        "exit_reasons": metrics.get("exit_reasons", {}),
+        "enter_tags": metrics.get("enter_tags", {}),
+        "duration": metrics.get("duration", {}),
+        "funding_total": metrics.get("funding_total", 0),
+        "patterns": perf.get("patterns", {}),
+    }
+    for key, value in sections.items():
+        slim[key] = value
+        if len(serialize()) > detail_budget:
+            del slim[key]
+            slim["details_omitted"].append(key)
+
+    limit = cfg("llm", "trade_history_count", default=20)
+    include = cfg("llm", "include_trade_history", default=True)
+    trades = perf.get("recent", [])[-limit:] if include and limit > 0 else []
+    slim["trades"] = []
+    for trade in reversed(trades):
+        entry = {
+            "id": trade.get("id"), "pair": trade.get("pair"), "open": trade.get("open"),
+            "dir": "short" if trade.get("is_short") else "long", "lev": trade.get("leverage"),
+            "pct": trade.get("profit_pct"), "abs": trade.get("profit_abs"),
+            "dur_min": trade.get("duration_min"), "entry": trade.get("enter_tag"),
+            "exit": trade.get("exit_reason"), "sl_pct": trade.get("stop_loss_pct"),
+            "open_date": trade.get("open_date_utc", trade.get("open_date")),
+            "close_date": trade.get("close_date_utc", trade.get("close_date")),
+        }
+        slim["trades"].insert(0, entry)
+        if len(serialize()) > detail_budget:
+            slim["trades"].pop(0)
+            break
+    slim["trades_omitted"] = len(perf.get("recent", [])) - len(slim["trades"])
+    result = serialize()
+    if len(result) > max_chars:
+        append_log("WARNING", "LLM performance summary exceeds budget to preserve core metrics and error context")
+    return result
 
 
 def _trim_history(history: str, max_chars: int = 1500) -> str:
     if not history:
         return "No previous evolutions."
-    lines = history.strip().splitlines()
-    trimmed = "\n".join(lines[-20:])
-    return trimmed[-max_chars:] if len(trimmed) > max_chars else trimmed
+    selected = []
+    for line in reversed(history.strip().splitlines()[-20:]):
+        if len("\n".join([line, *selected])) > max_chars:
+            break
+        selected.insert(0, line)
+    return "\n".join(selected) or "History entry exceeds the summary budget."
 
 
 # ══════════════════════════════════════════════════════════════
@@ -355,7 +377,7 @@ class LLMImprover:
         else:
             append_log("INFO",
                 f"Analysis: concept={analysis.get('chosen_concept')} | "
-                f"weakness={analysis.get('primary_weakness','?')[:80]}")
+                f"weakness={str(analysis.get('primary_weakness') or '?')[:80]}")
 
         # ── Step 2: Code ─────────────────────────────────────
         # Extra imports allowed by the user in config
@@ -396,6 +418,9 @@ class LLMImprover:
             return None
         append_log("INFO", f"Code prompt chars={prompt_chars} (~{estimated_tokens} tokens)")
 
+        original_code_user = code_user
+        retry_extra = max(0, min(prompt_chars // 10, max_tokens_budget * 4 - prompt_chars))
+        feedback_budget = min(600, max(0, retry_extra - 120))
         max_attempts = 3
         for attempt in range(max_attempts):
             try:
@@ -405,7 +430,6 @@ class LLMImprover:
                     if self._validate(cleaned, sname):
                         # Store model info for checkpoint metadata
                         _used_model = getattr(self, "_last_actual_model", None)
-                        _cfg_model  = cfg("llm", {}).get(provider, {}).get("model", "") if False else ""
                         try:
                             _cfg_model = cfg("llm", provider, default={}).get("model", "")
                         except Exception:
@@ -416,6 +440,10 @@ class LLMImprover:
                             f"LLM success gen={gen} attempt={attempt+1} "
                             f"chars={len(cleaned)}")
                         return cleaned
+                    feedback = ("\nPrevious response was rejected by the validator: "
+                                + self._validation_error[:feedback_budget]
+                                + "\nReturn a corrected complete standalone strategy.")
+                    code_user = original_code_user + feedback[:retry_extra]
                     msg = (f"Validation failed attempt {attempt+1}; "
                            "see the preceding validator warning for the cause")
                     logger.warning(msg); append_log("WARNING", msg)
@@ -459,7 +487,12 @@ class LLMImprover:
             # Extract JSON even if wrapped in extra prose
             m = re.search(r"\{.*\}", raw, re.DOTALL)
             if m:
-                return json.loads(m.group(0))
+                analysis = json.loads(m.group(0))
+                required = ("chosen_concept", "implementation_plan", "expected_impact", "risk")
+                if not isinstance(analysis, dict) or any(
+                        not isinstance(analysis.get(key), str) or not analysis[key].strip() for key in required):
+                    return None
+                return analysis
         except Exception as e:
             logger.debug(f"Analysis step exception: {e}")
         return None
@@ -469,6 +502,8 @@ class LLMImprover:
         # ── Gather config params for logging ─────────────────────
         c = cfg("llm", provider, default={})
         log_params = {
+            "prompt_chars": len(system) + len(user),
+            "estimated_prompt_tokens": (len(system) + len(user) + 3) // 4,
             "model":       c.get("model", "?"),
             "max_tokens":  c.get("max_tokens", "?"),
             "temperature": c.get("temperature", "n/a" if provider in ("anthropic", "ollama") else 0.6),
@@ -585,6 +620,8 @@ class LLMImprover:
             raise Exception(f"HTTP {r.status_code}: {body}")
 
         data  = r.json()
+        if data["choices"][0].get("finish_reason") == "length":
+            raise ValueError("LLM output reached the token limit; increase provider max_tokens")
         text  = data["choices"][0]["message"]["content"]
         usage = data.get("usage", {})
         # Capture the model actually used (OpenRouter may route to a different model)
@@ -622,121 +659,84 @@ class LLMImprover:
         return raw.strip()
 
     def _sanitize(self, code: str) -> str:
-        """
-        Fix common LLM mistakes before deploying:
-        - CRLF line endings -> LF
-        - Windows paths in string literals (e.g. D:\\Python\\freqtrade) produce
-          SyntaxWarning or re.error. Strategy code never needs Windows paths,
-          so replace every backslash inside string literals with a forward slash.
-        """
-        import re as _re
-
-        # Normalize line endings
-        code = code.replace('\r\n', '\n').replace('\r', '\n')
-
-
-        # ── Auto-inject missing imports ───────────────────────────
-        # The LLM sometimes uses stdlib names without importing them.
-        # We detect usage and inject the import if it's absent.
-        _AUTO_IMPORTS = [
-            ("Decimal",     "from decimal import Decimal"),
-            ("dataclass",   "from dataclasses import dataclass, field"),
-            ("field",       "from dataclasses import dataclass, field"),
-            ("Optional",    "from typing import Optional, List, Dict, Tuple"),
-            ("List",        "from typing import Optional, List, Dict, Tuple"),
-            ("Dict",        "from typing import Optional, List, Dict, Tuple"),
-            ("Tuple",       "from typing import Optional, List, Dict, Tuple"),
-            ("Union",       "from typing import Union"),
-            ("Any",         "from typing import Any"),
-            ("Callable",    "from typing import Callable"),
-            ("defaultdict", "from collections import defaultdict"),
-            ("deque",       "from collections import deque"),
-            ("datetime",    "from datetime import datetime, timezone, timedelta"),
-            ("timezone",    "from datetime import datetime, timezone, timedelta"),
-            ("timedelta",   "from datetime import datetime, timezone, timedelta"),
-            ("math",        "import math"),
-            ("statistics",  "import statistics"),
-        ]
-        _header = "\n".join(code.split("\n")[:80])
-        _to_inject = []
-        _seen_lines = set()
-        for _nm, _imp in _AUTO_IMPORTS:
-            if _imp in _seen_lines:
-                continue
-            if _imp in _header:
-                _seen_lines.add(_imp)
-                continue
-            if re.search(r'\b' + _nm + r'\b', code):
-                _to_inject.append(_imp)
-                _seen_lines.add(_imp)
-        if _to_inject:
-            _lines = code.split("\n")
-            _insert_at = 0
-            for _i, _ln in enumerate(_lines[:80]):
-                _s = _ln.strip()
-                if _s.startswith("import ") or _s.startswith("from "):
-                    _insert_at = _i + 1
-            for _imp in reversed(_to_inject):
-                _lines.insert(_insert_at, _imp)
-            code = "\n".join(_lines)
-
-        # Replace Unicode whitespace look-alikes with plain ASCII space/nothing.
-        # LLMs often emit NBSP, NNBSP, thin-space etc. in comments/strings.
-        for _uch, _repl in [
-            ('\u00ad', ''),    # SOFT HYPHEN — invisible, just remove
-            ('\u00a0', ' '),   # NO-BREAK SPACE
-            ('\u202f', ' '),   # NARROW NO-BREAK SPACE (NNBSP)
-            ('\u2009', ' '),   # THIN SPACE
-            ('\u2008', ' '),   # PUNCTUATION SPACE
-            ('\u2007', ' '),   # FIGURE SPACE
-            ('\u2006', ' '),   # SIX-PER-EM SPACE
-            ('\u2005', ' '),   # FOUR-PER-EM SPACE
-            ('\u2004', ' '),   # THREE-PER-EM SPACE
-            ('\u2003', ' '),   # EM SPACE
-            ('\u2002', ' '),   # EN SPACE
-            ('\u3000', ' '),   # IDEOGRAPHIC SPACE
-            ('\u205f', ' '),   # MEDIUM MATHEMATICAL SPACE
-        ]:
-            code = code.replace(_uch, _repl)
-
-        def _slashes_to_fwd(m):
-            # Replace all backslashes inside the matched string literal
-            return m.group(0).replace('\\', '/')
-
-        # Double-quoted single-line literals
-        code = _re.sub(r'"[^"\n]*"', _slashes_to_fwd, code)
-        # Single-quoted single-line literals
-        code = _re.sub(r"'[^'\n]*'", _slashes_to_fwd, code)
-        return code
+        """Normalize line endings while preserving Python literals and imports."""
+        return code.replace("\r\n", "\n").replace("\r", "\n")
 
     def _validate(self, code: str, sname: str) -> bool:
-        required = [
-            f"class {sname}",
-            "def populate_indicators",
-            "def populate_entry_trend",
-            "def populate_exit_trend",
-            "INTERFACE_VERSION = 3",
-            "can_short = True",
-        ]
-        for check in required:
-            if check not in code:
-                logger.warning(f"LLM output missing: {check}")
-                return False
-        import warnings as _warnings
+        self._validation_error = ""
         try:
-            with _warnings.catch_warnings():
-                _warnings.simplefilter("error")   # treat SyntaxWarning as error
-                compile(code, "<llm_output>", "exec")
-        except (SyntaxError, Exception) as e:
-            # Check if this looks like truncation (syntax error near end of file)
-            total_lines = code.count("\n")
-            err_line = getattr(e, "lineno", 0) or 0
-            if err_line and err_line >= total_lines - 5:
-                logger.warning(
-                    f"LLM output appears TRUNCATED at line {err_line}/{total_lines} "
-                    f"— increase max_tokens in config.yaml (currently hitting token limit)"
-                )
-            else:
-                logger.warning(f"LLM syntax/compile error: {e}")
+            import warnings
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                tree = ast.parse(code)
+                compile(tree, "<llm_output>", "exec")
+            classes = [node for node in tree.body
+                       if isinstance(node, ast.ClassDef) and node.name == sname]
+            if len(classes) != 1:
+                raise ValueError(f"Expected one top-level class {sname}")
+            strategy = classes[0]
+            # Standalone output must extend FreqTrade's IStrategy directly.
+            bases = {"IStrategy"}
+            for node in tree.body:
+                if isinstance(node, ast.ImportFrom) and node.module == "freqtrade.strategy":
+                    bases.update(alias.asname or alias.name for alias in node.names
+                                 if alias.name == "IStrategy")
+            if not any((isinstance(base, ast.Name) and base.id in bases)
+                       or (isinstance(base, ast.Attribute) and base.attr == "IStrategy")
+                       for base in strategy.bases):
+                raise ValueError("Strategy must directly inherit FreqTrade IStrategy")
+            methods = {node.name: node for node in strategy.body if isinstance(node, ast.FunctionDef)}
+            for method in ("populate_indicators", "populate_entry_trend", "populate_exit_trend"):
+                if method not in methods:
+                    raise ValueError(f"Missing strategy method {method}")
+                names = [arg.arg for arg in methods[method].args.posonlyargs + methods[method].args.args]
+                if names[:3] != ["self", "dataframe", "metadata"]:
+                    raise ValueError(f"Invalid signature for {method}")
+            attributes = {}
+            for node in strategy.body:
+                if isinstance(node, ast.Assign):
+                    for target in node.targets:
+                        if isinstance(target, ast.Name):
+                            attributes[target.id] = node.value
+                elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                    attributes[node.target.id] = node.value
+            for key, expected in (("INTERFACE_VERSION", 3), ("can_short", True)):
+                value = attributes.get(key)
+                if (not isinstance(value, ast.Constant) or type(value.value) is not type(expected)
+                        or value.value != expected):
+                    raise ValueError(f"Required strategy setting {key} = {expected}")
+        except Exception as exc:
+            self._validation_error = str(exc)
+            logger.warning(f"LLM validation failed: {exc}")
             return False
-        return True
+        return self._runtime_validate(code, sname)
+
+    def _runtime_validate(self, code: str, sname: str) -> bool:
+        """Import and instantiate in FreqTrade's interpreter, outside the trading process."""
+        directory = STATE_DIR / "validation"
+        directory.mkdir(parents=True, exist_ok=True)
+        try:
+            with tempfile.TemporaryDirectory(dir=directory) as folder:
+                strategy = Path(folder) / "candidate.py"
+                strategy.write_text(code, encoding="utf-8")
+                config = read_ft_config()
+                minimal = {key: config[key] for key in ("stake_currency", "timeframe", "trading_mode", "dry_run") if key in config}
+                minimal["exchange"] = {"name": config.get("exchange", {}).get("name", "")}
+                config_path = Path(folder) / "config.json"
+                config_path.write_text(json.dumps(minimal), encoding="utf-8")
+                result = subprocess.run(
+                    [str(ft_python()), "-I", "-B", str(BASE_DIR / "autoevolve" / "validate_strategy.py"),
+                     str(strategy), sname, str(config_path)],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=45,
+                    cwd=BASE_DIR,
+                )
+                if result.returncode:
+                    raise ValueError((result.stderr or result.stdout)[-1200:])
+                for line in result.stdout.splitlines():
+                    if line.startswith("AUTOEVOLVE_VALIDATED:"):
+                        self.last_validated_timeframe = json.loads(line.split(":", 1)[1])["timeframe"]
+            return True
+        except Exception as exc:
+            self._validation_error = f"FreqTrade load validation failed: {str(exc)[-500:]}"
+            append_log("WARNING", self._validation_error)
+            return False

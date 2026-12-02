@@ -38,7 +38,7 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
-from .utils import cfg, append_log
+from .utils import cfg, append_log, as_utc, read_ft_config
 
 logger = logging.getLogger("autoevolve.harvester")
 
@@ -149,12 +149,12 @@ def _build_sql(col_names: set, where: str = "") -> str:
         f"{exprs['open_trade_value']} AS open_trade_value",
     ]
     # Optional but useful
-    for col in ("trading_mode", "base_currency", "stake_currency", "strategy"):
+    for col in ("trading_mode", "base_currency", "stake_currency", "strategy", "timeframe"):
         if col in col_names:
             parts.append(f"COALESCE({col}, '') AS {col}")
 
     where_clause = f"WHERE {where}" if where else ""
-    return f"SELECT {', '.join(parts)} FROM trades {where_clause} ORDER BY COALESCE(close_date, open_date) ASC"
+    return f"SELECT {', '.join(parts)} FROM trades {where_clause} ORDER BY COALESCE(close_date, open_date) ASC, id ASC"
 
 
 # ── Core loader ───────────────────────────────────────────────────────────────
@@ -204,15 +204,18 @@ class Harvester:
             append_log("ERROR", f"harvester: cannot open DB {p}: {e}")
             return None
 
-    def _load(self, where: str = "") -> pd.DataFrame:
+    def _load(self, where: str = "", params: tuple = ()) -> pd.DataFrame:
         """Load trades from DB into a typed DataFrame."""
         result = self._open_db()
         if result is None:
             return pd.DataFrame()
         conn, col_names = result
         try:
+            if "strategy" in col_names:
+                where = f"({where}) AND strategy = ?" if where else "strategy = ?"
+                params = (*params, cfg("freqtrade", "strategy_name", default="AutoEvolveStrategy"))
             sql = _build_sql(col_names, where)
-            df  = pd.read_sql_query(sql, conn)
+            df  = pd.read_sql_query(sql, conn, params=params)
         except Exception as e:
             append_log("ERROR", f"harvester: query error: {e}")
             df = pd.DataFrame()
@@ -245,8 +248,8 @@ class Harvester:
         # trade_duration_min: computed from open/close dates
         if "open_date" in df.columns and "close_date" in df.columns:
             try:
-                od = pd.to_datetime(df["open_date"], errors="coerce", utc=True)
-                cd = pd.to_datetime(df["close_date"], errors="coerce", utc=True)
+                od = pd.to_datetime(df["open_date"], errors="coerce", utc=True, format="mixed")
+                cd = pd.to_datetime(df["close_date"], errors="coerce", utc=True, format="mixed")
                 df["trade_duration_min"] = ((cd - od)
                     .dt.total_seconds()
                     .div(60)
@@ -260,12 +263,29 @@ class Harvester:
 
     # ── Public API ────────────────────────────────────────────────────────────
 
-    def snapshot(self) -> dict:
+    def snapshot(self, since: Optional[str] = None, open_profits: Optional[list] = None) -> dict:
         """Full performance snapshot: closed trades + open count."""
         df = self._load()
         if df.empty:
             return self._empty_snapshot()
 
+        capital = self._initial_capital()
+        carryover_closed_pnl = 0.0
+        carryover_open = 0
+        if since:
+            cutoff = pd.Timestamp(as_utc(since))
+            closes = pd.to_datetime(df["close_date"], utc=True, errors="coerce", format="mixed")
+            if capital is not None:
+                capital += float(df.loc[(df["is_open"] == 0) & (closes <= cutoff), "profit_abs"].sum())
+            # Evaluate outcomes closed after deployment, including existing positions.
+            opens = pd.to_datetime(df["open_date"], utc=True, errors="coerce", format="mixed")
+            carryover_open = int(((opens < cutoff) & (df["is_open"] == 1)).sum())
+            carryover_closed_pnl = float(df.loc[(opens < cutoff) & (closes > cutoff) & (df["is_open"] == 0), "profit_abs"].sum())
+            df = df[(closes > cutoff) | (df["is_open"] == 1)].copy()
+            if df.empty:
+                empty = self._empty_snapshot()
+                empty["evaluation_since"] = since
+                return empty
         closed = df[df["is_open"] == 0].copy()
         open_  = df[df["is_open"] == 1]
 
@@ -274,11 +294,12 @@ class Harvester:
         last_entry_date = ""
         if "open_date" in df.columns and not df.empty:
             try:
-                last_entry_date = str(df["open_date"].max())[:19]
+                last_entry_date = as_utc(str(df["open_date"].max())).isoformat()
             except Exception:
                 pass
 
-        metrics = self._compute_metrics(closed)
+        by_id = {p["id"]: p for p in open_profits or [] if p.get("id") is not None}
+        by_pair = {p["pair"]: p for p in open_profits or []}
 
         # Recent trades (last 20 closed) for LLM context
         # All trades (closed + open) sorted by open_date ascending — LLM gets
@@ -318,6 +339,7 @@ class Harvester:
                 exit_reason = str(r.get("exit_reason", ""))
 
             recent.append({
+                "id":           int(r["id"]),
                 "pair":         r.get("pair", ""),
                 "open":         is_open,
                 "is_short":     bool(r.get("is_short", 0)),
@@ -331,6 +353,8 @@ class Harvester:
                 "stop_loss_pct":round(float(r.get("stop_loss_pct", 0)) * 100, 2),
                 "open_date":    open_dt_fmt,
                 "close_date":   close_dt_fmt,
+                "open_date_utc": as_utc(open_dt).isoformat(),
+                "close_date_utc": as_utc(str(r["close_date"])).isoformat() if not is_open else None,
             })
 
         # Open trade details for dashboard
@@ -348,15 +372,33 @@ class Harvester:
                 dur_min = 0.0
 
             open_list.append({
+                "id":         int(r["id"]),
                 "pair":       r.get("pair", ""),
                 "is_short":   bool(r.get("is_short", 0)),
                 "leverage":   round(float(r.get("leverage") or 1.0), 1),
                 "open_rate":  round(float(r.get("open_rate", 0)), 6),
-                "stake":      round(float(r.get("open_trade_value", r.get("stake_amount", 0))), 2),
+                "stake":      round(float(r.get("stake_amount", 0)), 2),
                 "enter_tag":  str(r.get("enter_tag", "")),
                 "open_date":  open_dt_fmt,
                 "duration_min": dur_min,
             })
+
+        for trade in open_list:
+            live = by_id.get(trade["id"])
+            if live is None and not by_id:
+                live = by_pair.get(trade["pair"])
+            trade["profit_pct"] = live.get("profit_pct") if live else None
+            trade["profit_abs"] = live.get("profit_abs") if live else None
+        available = all(trade["profit_abs"] is not None for trade in open_list)
+        open_pnl = round(sum(trade["profit_abs"] for trade in open_list), 4) if available else None
+        open_by_id = {trade["id"]: trade for trade in open_list}
+        for trade in recent:
+            if trade["open"]:
+                live = open_by_id[trade["id"]]
+                trade["profit_pct"] = live["profit_pct"]
+                trade["profit_abs"] = live["profit_abs"]
+        metrics = self._compute_metrics(closed, capital, live_open_pnl=open_pnl,
+                                        window_start=as_utc(since) if since else None)
 
         return {
             "total_closed": int(len(closed)),
@@ -366,20 +408,19 @@ class Harvester:
             "metrics":      metrics,
             "recent":       recent,
             "open_list":    open_list,
+            "evaluation_since": since,
+            "carryover_open": carryover_open,
+            "carryover_closed_pnl": round(carryover_closed_pnl, 4),
+            "open_profit_available": available,
+            "open_pnl": open_pnl,
         }
 
     def trades_since(self, since_dt_str: str) -> dict:
-        """Trades closed after a given datetime — used by rollback evaluator."""
+        """Trades closed after the UTC deployment cutoff, including existing positions."""
         if not since_dt_str:
             return self.snapshot()
-        try:
-            df = self._load(where=f"close_date > '{since_dt_str}' AND is_open = 0")
-        except Exception:
-            df = pd.DataFrame()
-        if df.empty:
-            return {"count": 0, "metrics": {}}
-        metrics = self._compute_metrics(df)
-        return {"count": int(len(df)), "metrics": metrics}
+        snap = self.snapshot(since=since_dt_str)
+        return {"count": snap["total_closed"], "metrics": snap["metrics"]}
 
     def open_trade_count(self) -> int:
         """Fast count of currently open trades."""
@@ -388,9 +429,13 @@ class Harvester:
             return 0
         conn, _ = result
         try:
-            n = conn.execute(
-                "SELECT COUNT(*) FROM trades WHERE is_open = 1"
-            ).fetchone()[0]
+            query = "SELECT COUNT(*) FROM trades WHERE is_open = 1"
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(trades)")}
+            params = ()
+            if "strategy" in columns:
+                query += " AND strategy = ?"
+                params = (cfg("freqtrade", "strategy_name", default="AutoEvolveStrategy"),)
+            n = conn.execute(query, params).fetchone()[0]
         except Exception:
             n = 0
         finally:
@@ -399,45 +444,93 @@ class Harvester:
 
     # ── Metrics engine ────────────────────────────────────────────────────────
 
-    def _compute_metrics(self, df: pd.DataFrame) -> dict:
+    def _initial_capital(self) -> Optional[float]:
+        """Capital at the start of the retained DB history, in stake currency."""
+        explicit = cfg("freqtrade", "initial_capital", default=None)
+        if explicit is not None:
+            return float(explicit) if float(explicit) > 0 else None
+        try:
+            config = read_ft_config()
+            capital = config.get("available_capital")
+            if capital is None and config.get("dry_run", False):
+                capital = config.get("dry_run_wallet", 1000)
+                if isinstance(capital, dict):
+                    capital = capital.get(config.get("stake_currency", "USDT"))
+            return float(capital) if capital is not None and float(capital) > 0 else None
+        except (OSError, ValueError, TypeError) as exc:
+            append_log("WARNING", f"harvester: initial capital unavailable: {exc}")
+            return None
+
+    def _compute_metrics(self, df: pd.DataFrame, initial_capital: Optional[float] = None,
+                         live_open_pnl: Optional[float] = 0.0,
+                         as_of: Optional[datetime] = None,
+                         window_start: Optional[datetime] = None) -> dict:
         """Compute all strategy performance metrics from a closed-trades DataFrame."""
         if df.empty:
             return {}
 
+        df = df.sort_values(["close_date", "id"], kind="stable")
         p   = df["profit_ratio"].astype(float).values
         abs_  = df["profit_abs"].astype(float).values
 
         wins  = p[p >  0]
-        loss  = p[p <= 0]
+        loss  = p[p < 0]
         n     = len(p)
 
         # ── Core metrics ──────────────────────────────────────────
         win_rate      = round(len(wins) / n, 4) if n else 0.0
-        gross_profit  = float(np.sum(wins))
-        gross_loss    = float(abs(np.sum(loss)))
-        profit_factor = round(gross_profit / gross_loss, 4) if gross_loss > 0 else 999.0
+        gross_profit  = float(abs_[abs_ > 0].sum())
+        gross_loss    = float(-abs_[abs_ < 0].sum())
+        profit_factor = round(gross_profit / gross_loss, 4) if gross_loss > 0 else None
 
         # ── Risk-adjusted metrics ─────────────────────────────────
-        # Sharpe: annualised using 15m candles (96 candles/day × 365 days)
-        periods_per_year = 96 * 365
-        mean_p = float(np.mean(p)) if n else 0.0
-        std_p  = float(np.std(p, ddof=1)) if n > 1 else 0.0
-        sharpe  = round((mean_p / std_p) * math.sqrt(periods_per_year), 4) if std_p > 0 else 0.0
-
-        # Sortino: only downside deviation
-        neg_p   = p[p < 0]
-        down_std = float(np.std(neg_p, ddof=1)) if len(neg_p) > 1 else std_p
-        sortino  = round((mean_p / down_std) * math.sqrt(periods_per_year), 4) if down_std > 0 else 0.0
-
-        # Max drawdown (on cumulative profit_ratio)
-        cum  = np.cumsum(p)
-        peak = np.maximum.accumulate(cum)
-        mdd  = round(float(np.max(peak - cum)), 6) if n > 1 else 0.0
+        cum_pnl = np.r_[0.0, np.cumsum(abs_)]
+        mdd = None
+        sharpe = sortino = None
+        risk_samples = 0
+        interval = float(cfg("metrics", "risk_interval_minutes", default=5))
+        if not math.isfinite(interval) or interval <= 0:
+            raise ValueError("metrics.risk_interval_minutes must be positive")
+        if initial_capital is not None and initial_capital > 0:
+            equity = initial_capital + cum_pnl
+            peaks = np.maximum.accumulate(equity)
+            mdd = round(float(np.max((peaks - equity) / peaks)), 6)
+            # Fixed intraday samples plus a provisional current candle, updated now.
+            # Historical points are realized equity. Only the current point can
+            # include live open PnL because SQLite has no historical mark-to-market.
+            closes = pd.to_datetime(df["close_date"], utc=True, format="mixed")
+            opens = pd.to_datetime(df["open_date"], utc=True, format="mixed")
+            now = pd.Timestamp(as_of or datetime.now(timezone.utc))
+            if now.tzinfo is None:
+                now = now.tz_localize("UTC")
+            now = now.tz_convert("UTC")
+            frequency = pd.Timedelta(minutes=interval)
+            start = pd.Timestamp(window_start or opens.min()).floor(frequency)
+            boundaries = pd.date_range(start + frequency, now.floor(frequency), freq=frequency)
+            if now > start and (len(boundaries) == 0 or boundaries[-1] < now):
+                boundaries = boundaries.append(pd.DatetimeIndex([now]))
+            if len(boundaries):
+                indices = np.searchsorted(pd.DatetimeIndex(closes).as_unit("ns").asi8,
+                                          boundaries.as_unit("ns").asi8, side="right")
+                balances = initial_capital + np.r_[0.0, cum_pnl[indices]]
+                if live_open_pnl is not None:
+                    balances[-1] += live_open_pnl
+                if np.all(balances[:-1] > 0):
+                    returns = np.diff(balances) / balances[:-1]
+                    risk_samples = len(returns)
+                    if risk_samples >= 2:
+                        mean_return = float(np.mean(returns))
+                        std_return = float(np.std(returns, ddof=1))
+                        downside = float(np.sqrt(np.mean(np.minimum(returns, 0) ** 2)))
+                        if std_return > 0:
+                            sharpe = round(mean_return / std_return * math.sqrt(365 * 24 * 60 / interval), 4)
+                        if downside > 0:
+                            sortino = round(mean_return / downside * math.sqrt(365 * 24 * 60 / interval), 4)
 
         # Expectancy
         avg_win  = round(float(np.mean(wins)), 6) if len(wins) else 0.0
         avg_loss = round(float(np.mean(loss)), 6) if len(loss) else 0.0
-        expectancy = round(win_rate * avg_win + (1 - win_rate) * avg_loss, 6)
+        expectancy = round(float(np.mean(p)), 6)
 
         # ── Total PnL (USDT) ──────────────────────────────────────
         total_pnl = round(float(np.sum(abs_)), 4)
@@ -483,6 +576,7 @@ class Harvester:
                     "count":    int(len(grp_p)),
                     "win_rate": round(float(np.mean(grp_p > 0)), 3),
                     "total_pct":round(float(np.sum(grp_p))  * 100, 3),
+                    "total_pnl":round(float(grp["profit_abs"].sum()), 4),
                 }
 
         # ── Duration stats ────────────────────────────────────────
@@ -509,7 +603,6 @@ class Harvester:
 
         # ── Profit drawdown from peak ─────────────────────────────
         # Cumulative PnL curve, find peak, measure current drop from it
-        cum_pnl    = np.cumsum(abs_)
         peak_pnl   = float(np.max(cum_pnl)) if len(cum_pnl) else 0.0
         current_pnl = float(cum_pnl[-1]) if len(cum_pnl) else 0.0
         # Drawdown as % of peak (only meaningful when peak > 0)
@@ -519,6 +612,14 @@ class Harvester:
             pnl_drawdown_pct = 0.0
 
         return {
+            "metric_version":     3,
+            "initial_capital":    initial_capital,
+            "drawdown_basis":     "realized_equity_at_trade_close",
+            "risk_basis":         "intraday_realized_history_provisional_current_equity",
+            "risk_samples":       risk_samples,
+            "risk_interval_minutes": interval,
+            "risk_includes_current_open_pnl": live_open_pnl is not None,
+            "profit_factor_no_losses": gross_loss == 0 and gross_profit > 0,
             "total":              n,
             "win_rate":           win_rate,
             "peak_pnl":           round(peak_pnl, 4),
@@ -530,6 +631,7 @@ class Harvester:
             "max_drawdown":   mdd,
             "total_pnl":      total_pnl,
             "expectancy":     expectancy,
+            "expectancy_abs": round(float(np.mean(abs_)), 4),
             "avg_win":        avg_win,
             "avg_loss":       avg_loss,
             "gross_profit":   round(gross_profit, 4),
@@ -551,7 +653,7 @@ class Harvester:
         profits = df["profit_ratio"].astype(float).values[::-1]
         count = 0
         for p in profits:
-            if p <= 0:
+            if p < 0:
                 count += 1
             else:
                 break
